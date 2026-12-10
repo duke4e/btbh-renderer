@@ -650,6 +650,29 @@ of it from the review's fix round, its cause not found) and +0.016 fully wet; wi
 face bit, nothing to measure in the first cut (the fix round's not measured without SPECULAR); the cold prewarm makes
 the same pipelines. CHIMERA, Tyrian3D and v1 need only a rebuild and draw 0.44.0's frames pixel for pixel.
 
+In 0.45.1 (`v0.45.1`, 2026-12-10; no shader or struct change): the fix for v2's Worm crash on the Xiaomi 12X, and the
+volume passes' bind guard.
+
+**The fix.** A spot (or omni) map with no caster no longer draws an empty depth pass. Adreno's driver crashed at the
+next compute dispatch (the volumes' froxel pass) after one; v2's Worm hides the kaiju but still asked for the spot's
+shadow. Such a frame reads no spot shadow, which is what the cleared map gave, with the same pipelines.
+`BTBHGPUSceneViewReport.spot_map` says `UINT32_MAX` for it. `BTBH_GPU_DEBUG_EMPTY_SPOT_PASS=1` draws the empty pass as
+0.45.0 did.
+
+**The bind guard.** Each volume pass now binds exactly the sampler slots its pipeline reads. Before the passes run, the
+present checks every pipeline, sampler, fallback, buffer and grid they bind, and that every texture they sample was
+made with `SDL_GPU_TEXTUREUSAGE_SAMPLER`. If a check fails, the frame draws without volumes and the present succeeds.
+`BTBHGPUSceneVolumeReport.fallback_reason` then says the new `BTBH_GPU_SCENE_VOLUME_FALLBACK_MISSING` (5,
+`BTBH_GPU_SCENE_HAS_VOLUME_FALLBACK_MISSING`), and the log names the object once (`BTBH volumes: ...`); please report
+that line. Two switches help on a device:
+- `BTBH_GPU_DEBUG_VOLUME_MISSING=1` forces the fallback;
+- `BTBH_GPU_DEBUG_VOLUME_SLOTS=<mask>` puts froxel slots 0 to 6 on their fallbacks (bits 0 to 6), skips the froxel or
+  integrate dispatch (`0x80`, `0x100`), and logs the froxel pass's bindings once.
+
+v2: bindgen picks up the new enum value; nothing else changes. A host that matches `fallback_reason` exhaustively adds
+MISSING. v2 may still stop asking for a spot shadow without a caster, though the renderer no longer needs that.
+CHIMERA, Tyrian3D and v1 need only a rebuild and draw 0.45.0's frames pixel for pixel.
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025 phase 2, draft),

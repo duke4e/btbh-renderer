@@ -11,7 +11,7 @@ extern "C" {
 /* The version of this API (semver, COORDINATION.md); release tags are v<major>.<minor>.<patch>. */
 #define BTBH_GPU_VERSION_MAJOR 0
 #define BTBH_GPU_VERSION_MINOR 45
-#define BTBH_GPU_VERSION_PATCH 0
+#define BTBH_GPU_VERSION_PATCH 1
 
 #define BTBH_GPU_DRIVER_NAME_CAPACITY 32u
 /* Lamps (street lamps, car headlights) a scene draw weighs per pixel (BTBHGPUSceneLighting.lamp_*). */
@@ -5496,7 +5496,8 @@ typedef struct BTBHGPUSceneViewReport {
     /* The view whose sun map it read: itself, or view 0 when its matrix is view 0's. UINT32_MAX without the sun's
        shadow. */
     uint32_t sun_map;
-    /* The same for the spot (or omni) map: 0 for an omni map. UINT32_MAX without the spot's shadow. */
+    /* The same for the spot (or omni) map: 0 for an omni map. UINT32_MAX without the spot's shadow, and (since 0.45.1)
+       when its map had no caster: the frame draws no pass for it and reads no spot shadow. */
     uint32_t spot_map;
     /* Its opaque order's sort (BTBHGPUScenePost.opaque_sort; 0 without one) and its draws' encoding, on the CPU. */
     double cpu_opaque_order_milliseconds;
@@ -6453,7 +6454,12 @@ enum {
        DEVICE fallback, where the ANALYTIC tier can't draw what the setting would show at the asked quality (local
        volumes, fields not along the view: since 0.33.0 those with a texture, or all without
        BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS), the empty frame says DEVICE, with quality ANALYTIC and view_count 0. */
-    BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY = 4
+    BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY = 4,
+    /* Since 0.45.1: something a volume pass binds was missing (a pipeline, a sampler, a grid texture, a buffer), so the
+       frame drew none, with quality OFF, rather than hand SDL or the driver a null object. A renderer bug: the log
+       names the object once (a line starting "BTBH volumes:"). BTBH_GPU_DEBUG_VOLUME_MISSING=1 makes every frame that
+       draws volumes take this fallback, to try a game's handling of it. */
+    BTBH_GPU_SCENE_VOLUME_FALLBACK_MISSING = 5
 };
 
 /* What the window's last scene present drew of its volumes (btbh_gpu_window_scene_volume_report). 32 bytes: quality 0,
@@ -6587,6 +6593,9 @@ BTBHGPUResult btbh_gpu_window_scene_volume_report(
 #define BTBH_GPU_SCENE_HAS_VOLUMES 1
 /* Defined when an empty frame runs no volume pass and BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY says so (since 0.19.1). */
 #define BTBH_GPU_SCENE_HAS_VOLUME_FALLBACK_EMPTY 1
+/* Defined when a frame whose volume passes would bind a missing object draws none and
+   BTBH_GPU_SCENE_VOLUME_FALLBACK_MISSING says so (since 0.45.1). */
+#define BTBH_GPU_SCENE_HAS_VOLUME_FALLBACK_MISSING 1
 /* Defined when BTBHGPUSceneVolumes.global_start and global_ramp, BTBHGPUSceneVolumeField.light_scale_256,
    BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT and BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES exist (since 0.19.1). */
 #define BTBH_GPU_SCENE_HAS_VOLUME_HAZE 1

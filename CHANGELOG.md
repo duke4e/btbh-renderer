@@ -6,6 +6,68 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.45.1] — 2026-12-10
+
+0.45.1: the fix for Be The Bullet Hell v2's Worm crash on the Xiaomi 12X: a spot map with no caster draws no pass; and
+the volume passes' bind guard. No shader or struct change; one enum value and its `HAS_` macro are new. A frame whose
+spot map has a caster, or that asks for no spot shadow, draws as in 0.45.0. The renderer's check on the release
+(`check.ps1`, Windows, Vulkan, RTX 3070 Ti): 102/102.
+
+Adreno's Vulkan driver dereferenced a null pointer in `vkCmdDispatch` at the volumes' froxel pass, on the first frame
+after the prewarm; only `BTBH_VOLUMES=0` avoided it. v2's bisect on the phone found the trigger: the Worm hides the
+kaiju but still asked for the spot's shadow, so the spot map's depth pass had no draw. With the kaiju drawn, or no spot
+shadow, it ran.
+
+- **A spot (or omni) map with no caster draws no pass.** No caster means no batch the spot pass takes: opaque, not an
+  FX card, `spot_shadow_visible` set, in the view's `shadow_visibility` when it has one, with an instance. The frame
+  then reads no spot shadow, as a map cleared to the far plane would give. That frame's surfaces and lit particles
+  draw as without the spot's shadow, with the same pipelines, so nothing new is compiled.
+  - The map isn't kept, so the next frame with a caster draws it whatever `shadow_update_period`.
+  - `BTBHGPUSceneViewReport.spot_map` says `UINT32_MAX` for that frame.
+  - The cascades' hero light reads no omni map that frame.
+  - `BTBH_GPU_DEBUG_EMPTY_SPOT_PASS=1` draws the empty pass as 0.45.0 did, to check a driver.
+  - The flags smoke checks it on its kaiju scene: the frame matches the one without the spot's shadow byte for byte,
+    only the sun's map is drawn, the switch draws two, and the kaiju casting draws its map again.
+- The sun's maps are drawn as before, even without a caster (no driver has failed on them).
+
+The volume passes' bind guard, from the hunt for the cause (none of it was the cause):
+
+- **Every volume pass binds exactly the samplers its pipeline was made with.** The froxel pass's variants that sample the
+  heightfield (the churn variant, its shares variant, the anchor variant) and the analytic pass's (churn, anchor) took
+  the heightfield's slot only while a texture stood in it. A slot left unbound reaches the driver as a null image view,
+  so the slot now takes the fallback field when there is no anchor texture. A shadow bit without a sun map takes the
+  fallback shadow.
+- **A missing or unsampleable object turns the frame's volumes off instead of reaching SDL or the driver.** After
+  packing, the present checks what the passes bind:
+  - the froxel, integrate, apply or analytic pipeline;
+  - the samplers and the fallback textures;
+  - the records' buffer and transfer buffers;
+  - each drawing view's grid, the depth texture and FSR 3's reactive mask;
+  - every texture a pass samples, which must have been made with `SDL_GPU_TEXTUREUSAGE_SAMPLER`. SDL gives a texture
+    without it no sampling view, which reaches the driver as a null descriptor. The usage is read from the create info
+    SDL keeps at the start of each texture, and only once it reads back right from the fallback field.
+
+  If any check fails, the frame draws as a frame without volumes and the present succeeds. The log names the problem
+  once (`BTBH volumes: <what>, so the frame draws without volumes ...`), and
+  `BTBHGPUSceneVolumeReport.fallback_reason` is the new `BTBH_GPU_SCENE_VOLUME_FALLBACK_MISSING` (5) with quality OFF
+  (`BTBH_GPU_SCENE_HAS_VOLUME_FALLBACK_MISSING`). The encode functions refuse such an object with an error rather than
+  bind it. The ensures make all of it for a frame that draws, so the fallback means a renderer bug: please report its
+  line.
+- `BTBH_GPU_DEBUG_VOLUME_MISSING=1` forces the fallback on every frame that draws volumes, to check a game's handling of
+  it. The volumes smoke checks it at LOW and ANALYTIC: the frame matches the frame without volumes byte for byte, runs no
+  pass, and the next frame draws the volumes again.
+- `BTBH_GPU_DEBUG_VOLUME_SLOTS=<mask>` (decimal, or hex with `0x`) takes a grid frame's passes apart on a device:
+  - bits 0 to 6 give the froxel pass's sampler slot of that number its fallback:
+    - slots 0 to 3, the fields' writes: the fallback field;
+    - slot 4, the last visibility: the fallback history;
+    - slot 5, the sun map: the fallback shadow;
+    - slot 6, the heightfield: the fallback field;
+  - `0x80` binds the froxel pass but dispatches nothing, and `0x100` does the same for the integrate pass;
+  - set, even to `0`, it logs the froxel pass's bindings once a window: the pipeline, its sampler count, and each slot's
+    source, texture and create info.
+
+  The volumes smoke checks `0`, `0x7f` and `0x180`.
+
 ## [0.45.0] — 2026-12-10
 
 0.45.0: three changes for Be The Bullet Hell v2. The soft fade on refraction and under the cascades (RFC 0037, v2's soft

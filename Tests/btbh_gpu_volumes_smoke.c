@@ -4995,6 +4995,74 @@ static void close_window(SmokeWindow *smoke) {
     btbh_gpu_window_destroy(smoke->window);
 }
 
+/* Since 0.45.1: a frame whose volume passes would bind a missing object (BTBH_GPU_DEBUG_VOLUME_MISSING=1 pretends one)
+   draws as the frame without volumes to the byte, with no pass, says FALLBACK_MISSING with quality OFF, and the present
+   succeeds; the next frame without the switch draws them again. At LOW (the grid) and ANALYTIC. */
+static void check_missing_fallback(SmokeWindow *smoke, FieldTexture *current, FieldTexture *previous) {
+    Params params = params_default();
+    BTBHGPUSceneReport report;
+    set_volumes(smoke, NULL);
+    uint8_t *off = frame_pixels(smoke, &params, &report);
+    static const uint8_t qualities[2] = {BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC};
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        GridCase grid;
+        grid_case(&grid, current, previous, qualities[index], true);
+        set_volumes(smoke, &grid.volumes);
+        uint8_t *frame = frame_pixels(smoke, &params, &report);
+        expect_drawn(smoke, qualities[index], 1u, "missing fallback: before");
+        assert(differing_pixels(off, frame) > 0u);
+        free(frame);
+        (void)SDL_setenv_unsafe("BTBH_GPU_DEBUG_VOLUME_MISSING", "1", 1);
+        frame = frame_pixels(smoke, &params, &report);
+        (void)SDL_unsetenv_unsafe("BTBH_GPU_DEBUG_VOLUME_MISSING");
+        BTBHGPUSceneVolumeReport r;
+        assert(btbh_gpu_window_scene_volume_report(smoke->window, &r) == BTBH_GPU_OK);
+        const uint32_t passes = btbh_gpu_window_scene_volume_passes(smoke->window);
+        if (r.fallback_reason != BTBH_GPU_SCENE_VOLUME_FALLBACK_MISSING ||
+            r.quality != BTBH_GPU_SCENE_VOLUME_QUALITY_OFF || r.view_count != 0u || passes != 0u ||
+            differing_pixels(off, frame) != 0u) {
+            fprintf(stderr, "missing fallback (quality %u): fallback %u, quality %u, views %u, passes %u, %u pixels "
+                "differ from the frame without volumes\n", qualities[index], r.fallback_reason, r.quality, r.view_count,
+                passes, differing_pixels(off, frame));
+            assert(false);
+        }
+        free(frame);
+        frame = frame_pixels(smoke, &params, &report);
+        expect_drawn(smoke, qualities[index], 1u, "missing fallback: after");
+        free(frame);
+    }
+    set_volumes(smoke, NULL);
+    free(off);
+    /* SDL's texture create info reads back here, so the check that every sampled texture has SAMPLER usage runs. */
+    assert(btbh_gpu_window_scene_volume_info_peek(smoke->window) == 1);
+    printf("missing fallback: LOW and ANALYTIC draw as the frame without volumes, FALLBACK_MISSING, no pass\n");
+}
+
+/* Since 0.45.1: BTBH_GPU_DEBUG_VOLUME_SLOTS. Set to 0 (the bindings' log alone), every froxel slot on its fallback
+   (0x7f) and both passes without their dispatches (0x180), a grid frame still draws its volumes with every pass
+   encoded, the present succeeding. (No pixel check: the volumes' history makes consecutive frames differ.) */
+static void check_debug_slots(SmokeWindow *smoke, FieldTexture *current, FieldTexture *previous) {
+    Params params = params_default();
+    BTBHGPUSceneReport report;
+    GridCase grid;
+    grid_case(&grid, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+    set_volumes(smoke, &grid.volumes);
+    free(frame_pixels(smoke, &params, &report));
+    expect_drawn(smoke, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, 1u, "debug slots: without");
+    static const char *const masks[3] = {"0", "0x7f", "0x180"};
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        (void)SDL_setenv_unsafe("BTBH_GPU_DEBUG_VOLUME_SLOTS", masks[index], 1);
+        uint8_t *frame = frame_pixels(smoke, &params, &report);
+        (void)SDL_unsetenv_unsafe("BTBH_GPU_DEBUG_VOLUME_SLOTS");
+        char what[64];
+        (void)snprintf(what, sizeof(what), "debug slots %s", masks[index]);
+        expect_drawn(smoke, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, 1u, what);
+        free(frame);
+    }
+    set_volumes(smoke, NULL);
+    printf("debug slots: 0, 0x7f and 0x180 draw with every pass encoded\n");
+}
+
 static void check_missing_shader(BTBHGPUDevice *device) {
     ShaderCopy copy;
     memset(&copy, 0, sizeof(copy));
@@ -5185,6 +5253,8 @@ int main(void) {
     check_reactive(&b);
     check_setter(&a, &b, &current);
     check_fallbacks(device, &a);
+    check_missing_fallback(&a, &current, &previous);
+    check_debug_slots(&a, &current, &previous);
     check_missing_shader(device);
     check_before_volumes(device, &a, &current, &previous);
 

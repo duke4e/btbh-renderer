@@ -42,6 +42,8 @@
  *   column goes, the box's reflection stays, with no, normal and additive cascades; without SSR nothing changes.
  * - The spot occluder's flags (an orthographic spot map along the sun round a tall box) and
  *   BTBH_GPU_SCENE_BATCH_RECEIVES_NO_SPOT_SHADOW; the new refusals.
+ *   Since 0.45.1, the same spot map with no caster (the box hidden from it) draws no pass and the frame as without
+ *   the spot's shadow (BTBH_GPU_DEBUG_EMPTY_SPOT_PASS=1 draws the empty pass).
  * - BTBH_SMOKE_BENCH=facing: SSR_FACING_HITS's cost on the steep street.
  *
  * Set (0.11.0): KEEP_HBAO's transparent part with any ambient occlusion (v2 draws with contact AO): additive
@@ -2280,6 +2282,41 @@ static uint32_t outside_between(const uint8_t *mask_a, const uint8_t *mask_b, co
     return outside;
 }
 
+/* Since 0.45.1: a spot map with no caster draws no pass (Be The Bullet Hell v2's Worm: the kaiju hidden, the spot's
+   shadow still asked for; Adreno's driver crashed at the next compute dispatch after the empty depth pass). The frame
+   matches the one without the spot's shadow byte for byte, and only the sun's map is drawn.
+   BTBH_GPU_DEBUG_EMPTY_SPOT_PASS=1 draws the empty pass as 0.45.0 did; the kaiju casting draws its map again. */
+static void check_empty_spot_map(SmokeWindow *smoke) {
+    static Scene scene;
+    const Options options = { .name = "kaiju", .shadows = SHADOWS_SUN, .kaiju = true };
+    build_scene(smoke, &options, &scene);
+    scene.batches[scene.kaiju_box].spot_shadow_visible = 0u;
+    scene.lighting.spot_shadow_enabled = 0u;
+    uint8_t *off = render(smoke, &scene);
+    scene.lighting.spot_shadow_enabled = 1u;
+    int64_t before = btbh_gpu_window_scene_shadow_render_count(smoke->window, 0u);
+    uint8_t *empty = render(smoke, &scene);
+    const int64_t empty_maps = btbh_gpu_window_scene_shadow_render_count(smoke->window, 0u) - before;
+    expect_same("empty spot map: drawn as without the spot's shadow", off, empty);
+    (void)SDL_setenv_unsafe("BTBH_GPU_DEBUG_EMPTY_SPOT_PASS", "1", 1);
+    before = btbh_gpu_window_scene_shadow_render_count(smoke->window, 0u);
+    uint8_t *kept = render(smoke, &scene);
+    const int64_t kept_maps = btbh_gpu_window_scene_shadow_render_count(smoke->window, 0u) - before;
+    (void)SDL_unsetenv_unsafe("BTBH_GPU_DEBUG_EMPTY_SPOT_PASS");
+    scene.batches[scene.kaiju_box].spot_shadow_visible = 1u;
+    before = btbh_gpu_window_scene_shadow_render_count(smoke->window, 0u);
+    uint8_t *cast = render(smoke, &scene);
+    const int64_t cast_maps = btbh_gpu_window_scene_shadow_render_count(smoke->window, 0u) - before;
+    (void)expect_different("empty spot map: the kaiju casting against none", empty, cast);
+    printf("empty spot map: maps drawn %lld (no caster), %lld (BTBH_GPU_DEBUG_EMPTY_SPOT_PASS=1), %lld (the kaiju)\n",
+        (long long)empty_maps, (long long)kept_maps, (long long)cast_maps);
+    assert(empty_maps == 1 && kept_maps == 2 && cast_maps == 2);
+    free(off);
+    free(empty);
+    free(kept);
+    free(cast);
+}
+
 /* The spot occluder's flags and RECEIVES_NO_SPOT_SHADOW (0.10.0; Be The Bullet Hell v2's kaiju shadow). */
 static void check_spot_occluder(SmokeWindow *smoke) {
     static Scene scene;
@@ -3695,6 +3732,7 @@ int main(void) {
         check_keep_hbao_point_lights(&smoke);
         check_ssr_facing_hits(&smoke);
         check_spot_occluder(&smoke);
+        check_empty_spot_map(&smoke);
 #endif
 #if defined(SMOKE_HAS_0110)
         check_keep_hbao_any_ao(&smoke);

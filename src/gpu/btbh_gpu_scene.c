@@ -560,6 +560,15 @@ typedef struct BTBHGPUSceneVolumeRuntime {
     int storage;
     /* Since 0.19.1: whether empty frames skip their passes (btbh_gpu_scene_volume_empty_skip), as storage. */
     int empty_skip;
+    /* Since 0.45.1: the missing object the log last named (btbh_gpu_scene_volume_missing), so that it says each once;
+       NULL before any. */
+    const char *missing_said;
+    /* Since 0.45.1: whether SDL's texture create info can be read from a texture (btbh_gpu_scene_texture_info_peek),
+       checked on the fallback field when it is made: 0 not yet, 1 yes, 2 no (another layout: the checks that read it
+       are off). */
+    int info_peek;
+    /* Since 0.45.1: whether BTBH_GPU_DEBUG_VOLUME_SLOTS's line was said (once a window). */
+    bool slots_said;
 } BTBHGPUSceneVolumeRuntime;
 
 /* One skinned pose's bone palette as a temporal frame drew it (the next frame's previous palette). */
@@ -12318,6 +12327,33 @@ static bool btbh_gpu_scene_render_particle_transmittance(
     return true;
 }
 
+/* Since 0.45.1: whether the spot (or omni) map has a caster to draw: a batch the spot pass takes
+   (btbh_gpu_scene_render_directional_shadow's test: opaque, no FX card, spot_shadow_visible, in `spot_visibility` when
+   given) with an instance and a geometry. The present draws no pass for a map without one: Adreno's Vulkan driver
+   (Xiaomi 12X, Be The Bullet Hell v2's Worm) crashed at the next compute dispatch after a depth pass with no draw. The
+   frame then reads the map as without the spot's shadow (fully lit, as the cleared map would). */
+static bool btbh_gpu_scene_spot_map_has_casters(
+    const BTBHGPUSceneGeometryBatch *batches,
+    uint32_t batch_count,
+    const uint8_t *spot_visibility
+) {
+    for (uint32_t batch_index = 0u; batches != NULL && batch_index < batch_count; ++batch_index) {
+        const BTBHGPUSceneGeometryBatch *batch = &batches[batch_index];
+        if (batch->transparency_enabled != 0u || btbh_gpu_fx_card(batch) || batch->spot_shadow_visible == 0u ||
+            (spot_visibility != NULL && spot_visibility[batch_index] == 0u) || batch->instance_count == 0u) {
+            continue;
+        }
+        const uint32_t geometry_count =
+            batch->kind == BTBH_GPU_SCENE_GEOMETRY_MODEL ? batch->model->primitive_count : 1u;
+        for (uint32_t geometry_index = 0u; geometry_index < geometry_count; ++geometry_index) {
+            if (btbh_gpu_scene_batch_uses_geometry(batch, geometry_index)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool btbh_gpu_scene_render_directional_shadow(
     SDL_GPUCommandBuffer *command,
     BTBHGPUSceneRuntime *runtime,
@@ -13646,6 +13682,9 @@ typedef struct BTBHGPUSceneViewFrame {
     SDL_GPUTexture *transmittance_map;
     const float *sun_matrix;
     const float *spot_matrix;
+    /* Since 0.45.1: its spot (or omni) map had no caster this frame and drew no pass
+       (btbh_gpu_scene_spot_map_has_casters): it reads no spot shadow. */
+    bool spot_empty;
     uint32_t *opaque_order;
     uint32_t opaque_order_count;
     /* What it drew (BTBHGPUSceneViewReport). */
@@ -14443,6 +14482,8 @@ static void btbh_gpu_scene_frame_uniforms(
     const float clip_plane[4],
     const float *sun_matrix,
     const float *spot_matrix,
+    /* Since 0.45.1: the view's spot map had no caster (BTBHGPUSceneViewFrame.spot_empty). */
+    bool spot_empty,
     BTBHGPUSceneUniforms *uniforms,
     BTBHGPUSceneFragmentUniforms *fragment_uniforms
 ) {
@@ -14721,7 +14762,8 @@ static void btbh_gpu_scene_frame_uniforms(
     /* BTBHGPUSceneLighting.spot_occluder_ambient_share (since 0.25.0; validated 0 to 1, 0 as before): the ambient the
        occluder's share takes with BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY. */
     fragment_uniforms->secondary_directional_shadow_controls[3] = view_lighting->spot_occluder_ambient_share;
-    fragment_uniforms->spot_shadow_controls[0] = (float)shadow_enabled[2];
+    /* (Since 0.45.1: none from a map that had no caster, btbh_gpu_scene_spot_map_has_casters.) */
+    fragment_uniforms->spot_shadow_controls[0] = spot_empty ? 0.0f : (float)shadow_enabled[2];
     fragment_uniforms->spot_shadow_controls[1] = view_lighting->spot_shadow_softness;
     fragment_uniforms->spot_shadow_controls[2] = (float)runtime->retained_spot_shadow_is_omni;
     fragment_uniforms->spot_shadow_controls[3] = view_lighting->spot_shadow_near;
@@ -17530,6 +17572,15 @@ static SDL_GPUTexture *btbh_gpu_scene_volume_texture(
     return SDL_CreateGPUTexture(device, &info);
 }
 
+/* Since 0.45.1: the create info SDL keeps at the start of a texture (each GPU backend's texture begins with SDL_gpu's
+   TextureCommonHeader, its SDL_GPUTextureCreateInfo), for the volume passes' check that a texture they sample was made
+   with SDL_GPU_TEXTUREUSAGE_SAMPLER (SDL gives one without it no sampling view, which reaches the driver as a null
+   descriptor) and BTBH_GPU_DEBUG_VOLUME_SLOTS's line. Read only while BTBHGPUSceneVolumeRuntime.info_peek is 1: the
+   fallback field read back as made. */
+static const SDL_GPUTextureCreateInfo *btbh_gpu_scene_texture_info_peek(const SDL_GPUTexture *texture) {
+    return (const SDL_GPUTextureCreateInfo *)(const void *)texture;
+}
+
 /* RFC 0019 phase 2 (since 0.29.0): whether the window's frames run the anchor variants (the froxel pass's, the analytic
    pass's): its volume anchor is set and a field of its setting is anchored (btbh_volume_anchored). */
 static bool btbh_gpu_scene_volume_anchor_runs(const BTBHGPUWindow *window) {
@@ -17668,6 +17719,13 @@ static bool btbh_gpu_scene_ensure_volumes(
             btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
             return false;
         }
+        /* (Since 0.45.1: whether SDL's create info reads back from a texture, on one whose info is known.) */
+        const SDL_GPUTextureCreateInfo *peek = btbh_gpu_scene_texture_info_peek(volumes->fallback_field);
+        volumes->info_peek = peek->type == info.type && peek->format == info.format && peek->usage == info.usage &&
+                peek->width == info.width && peek->height == info.height &&
+                peek->layer_count_or_depth == info.layer_count_or_depth && peek->num_levels == info.num_levels
+            ? 1
+            : 2;
     }
     const bool grid = setup->volume_quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
     char path[BTBH_GPU_SCENE_PATH_CAPACITY];
@@ -17860,7 +17918,8 @@ static float btbh_gpu_scene_volume_halton(uint64_t index, uint32_t base) {
 /* What one frame's volumes draw, worked out by btbh_gpu_scene_pack_volumes: the views that draw them (view_mask's bits;
    a view that isn't perspective, or whose near distance reaches past far, draws none) and the report's numbers. shown
    (since 0.19.1): the records over those views of local volumes that show (btbh_volume_shows); empty: the present
-   found nothing to draw (btbh_gpu.h's empty frame). */
+   found nothing to draw (btbh_gpu.h's empty frame); missing (since 0.45.1): something its passes bind was missing, so
+   it drew none (btbh_gpu_scene_volume_missing). */
 typedef struct BTBHGPUSceneVolumeFrame {
     uint32_t view_mask;
     uint32_t drawn;
@@ -17869,6 +17928,7 @@ typedef struct BTBHGPUSceneVolumeFrame {
     bool history_reset;
     bool orthographic;
     bool empty;
+    bool missing;
 } BTBHGPUSceneVolumeFrame;
 
 /* Since 0.19.1: whether any of the window's local volumes can show at a quality (btbh_volume_shows; none at ANALYTIC,
@@ -18200,6 +18260,323 @@ static SDL_GPUTexture *btbh_gpu_scene_volume_field_texture(const BTBHGPUSceneVol
     return texture != NULL && texture->texture != NULL ? texture->texture : volumes->fallback_field;
 }
 
+/* Since 0.45.1: the froxel pass's pipeline a frame runs, from what btbh_gpu_scene_pack_volumes packed (the shares, the
+   churn, the anchor) and the setting's global cap, and the samplers it was made with
+   (btbh_gpu_scene_ensure_volume_froxel): seven for the variants that also sample the heightfield (the churn variant,
+   its shares variant, the anchor variant), six for the rest. The pass binds exactly that many, the seventh the anchor's
+   heightfield or else the fallback field, so no slot the pipeline reads is ever left unbound (an unbound slot reaches
+   the driver as a null image view). NULL when it wasn't made. */
+static SDL_GPUComputePipeline *btbh_gpu_scene_volume_froxel_runs(
+    const BTBHGPUSceneVolumeRuntime *volumes,
+    bool global_cap,
+    uint32_t *sampler_count
+) {
+    const bool shares = volumes->shares_runs;
+    const bool churn = volumes->churn_runs;
+    const bool anchor = volumes->anchor_texture != NULL;
+    *sampler_count = churn || (!shares && anchor) ? 7u : 6u;
+    return shares
+        ? (churn
+            ? (global_cap ? volumes->froxel_global_cap_churn_shares_pipeline : volumes->froxel_churn_shares_pipeline)
+            : (global_cap ? volumes->froxel_global_cap_shares_pipeline : volumes->froxel_shares_pipeline))
+        : (churn
+            ? (global_cap ? volumes->froxel_global_cap_churn_pipeline : volumes->froxel_churn_pipeline)
+            : (anchor
+                ? (global_cap ? volumes->froxel_global_cap_anchor_pipeline : volumes->froxel_anchor_pipeline)
+                : (global_cap ? volumes->froxel_global_cap_pipeline : volumes->froxel_pipeline)));
+}
+
+/* Since 0.45.1: the apply pass's pipeline a frame runs (btbh_gpu_scene_encode_volume_apply): the grid's in the frame's
+   form (scene views, FSR 3's reactive mask when `reactive`, or plain), or the analytic pass's churn, anchor or plain
+   variant from what the frame packed; *heightfield whether it samples the heightfield too (the analytic pass's churn
+   and anchor variants: six samplers, btbh_gpu_scene_ensure_volumes; the sixth the anchor's heightfield or else the
+   fallback field). NULL when it wasn't made. */
+static SDL_GPUGraphicsPipeline *btbh_gpu_scene_volume_apply_runs(
+    const BTBHGPUSceneVolumeRuntime *volumes,
+    const BTBHGPUSceneFrameSetup *setup,
+    bool reactive,
+    bool *heightfield
+) {
+    const bool grid = setup->volume_quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
+    const uint32_t form = setup->views_clipped
+        ? (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_VIEWS
+        : (reactive ? (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_REACTIVE : (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_PLAIN);
+    const bool analytic_churn = !grid && volumes->churn_runs;
+    const bool analytic_anchor = !grid && volumes->anchor_texture != NULL;
+    *heightfield = analytic_churn || analytic_anchor;
+    return grid
+        ? volumes->apply_pipelines[form]
+        : (analytic_churn
+            ? volumes->analytic_churn_pipelines[form]
+            : (analytic_anchor ? volumes->analytic_anchor_pipelines[form] : volumes->analytic_pipelines[form]));
+}
+
+/* Since 0.45.1: BTBH_GPU_DEBUG_VOLUME_SLOTS, a bit mask (decimal, or hex with 0x) to take a grid frame's volume passes
+   apart on a device: bits 0 to 6 give the froxel pass's sampler slot of that number its fallback (the fallback field
+   for the fields' writes and the heightfield, the fallback history for the last visibility, the fallback shadow for the
+   sun map), BTBH_GPU_SCENE_VOLUME_DEBUG_NO_FROXEL_DISPATCH and _NO_INTEGRATE_DISPATCH bind each pass but dispatch
+   nothing. Set (even to 0) it also says the froxel pass's bindings once a window (btbh_gpu_scene_volume_say_slots). */
+#define BTBH_GPU_SCENE_VOLUME_DEBUG_NO_FROXEL_DISPATCH 0x80u
+#define BTBH_GPU_SCENE_VOLUME_DEBUG_NO_INTEGRATE_DISPATCH 0x100u
+
+static uint32_t btbh_gpu_scene_volume_debug_slots(bool *set) {
+    const char *value = SDL_getenv("BTBH_GPU_DEBUG_VOLUME_SLOTS");
+    *set = value != NULL && value[0] != '\0';
+    return *set ? (uint32_t)SDL_strtoul(value, NULL, 0) : 0u;
+}
+
+/* Since 0.45.1: the froxel pass's sampler slots for a view (btbh_gpu_scene_encode_volume_grids), with each one's source
+   for the log: the fields' writes (their textures, or the fallback field), the last visibility (or the fallback
+   history before the view has one), the sun map with the shadow bit (or the fallback shadow), the heightfield (or the
+   fallback field); BTBH_GPU_DEBUG_VOLUME_SLOTS's bits 0 to 6 (`debug_slots`) give a slot its fallback. */
+static void btbh_gpu_scene_volume_froxel_samplers(
+    const BTBHGPUSceneVolumeRuntime *volumes,
+    const BTBHGPUSceneVolumes *setting,
+    const BTBHGPUSceneViewFrame *view_frames,
+    uint32_t view_index,
+    uint32_t debug_slots,
+    SDL_GPUTextureSamplerBinding samplers[7],
+    const char *names[7]
+) {
+    const BTBHGPUSceneVolumeView *view = &volumes->views[view_index];
+    const BTBHVolumeFroxelUniforms *u = &volumes->froxel_uniforms[view_index];
+    static const char *const field_names[4] = {
+        "field 0's texture", "field 0's previous texture", "field 1's texture", "field 1's previous texture",
+    };
+    for (uint32_t slot = 0u; slot < 7u; ++slot) {
+        SDL_zero(samplers[slot]);
+        samplers[slot].sampler = volumes->linear_sampler;
+    }
+    for (uint32_t field = 0u; field < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++field) {
+        const BTBHGPUTexture *writes[2] = {setting->fields[field].texture, setting->fields[field].previous_texture};
+        for (uint32_t which = 0u; which < 2u; ++which) {
+            const uint32_t slot = field * 2u + which;
+            const bool own = writes[which] != NULL && writes[which]->texture != NULL;
+            samplers[slot].texture = btbh_gpu_scene_volume_field_texture(volumes, writes[which]);
+            names[slot] = own ? field_names[slot] : "the fallback field";
+        }
+    }
+    const bool history = u->camera_position[3] > 0.5f;
+    samplers[4].texture = history ? view->visibility[view->visibility_index] : volumes->fallback_history;
+    names[4] = history ? "the last visibility" : "the fallback history";
+    const bool shadow = (u->controls[2] & BTBH_VOLUME_CONTROL_SHADOW) != 0u && view_frames[view_index].sun_map != NULL;
+    samplers[5].texture = shadow ? view_frames[view_index].sun_map : volumes->fallback_shadow;
+    samplers[5].sampler = volumes->compare_sampler;
+    names[5] = shadow ? "the sun map" : "the fallback shadow";
+    const bool anchor = volumes->anchor_texture != NULL;
+    samplers[6].texture = anchor ? volumes->anchor_texture : volumes->fallback_field;
+    names[6] = anchor ? (volumes->anchor_texture == volumes->fallback_field ? "the fallback field" : "the heightfield")
+                      : "the fallback field";
+    for (uint32_t slot = 0u; slot < 7u; ++slot) {
+        if ((debug_slots & (1u << slot)) == 0u) {
+            continue;
+        }
+        samplers[slot].texture = slot == 4u
+            ? volumes->fallback_history
+            : (slot == 5u ? volumes->fallback_shadow : volumes->fallback_field);
+        names[slot] = slot == 4u
+            ? "the fallback history (debug)"
+            : (slot == 5u ? "the fallback shadow (debug)" : "the fallback field (debug)");
+    }
+}
+
+/* Since 0.45.1: whether a texture a volume pass samples can't be: NULL, or made without SDL_GPU_TEXTUREUSAGE_SAMPLER
+   (read where SDL's create info reads back, btbh_gpu_scene_texture_info_peek). */
+static bool btbh_gpu_scene_volume_unsampled(const BTBHGPUSceneVolumeRuntime *volumes, const SDL_GPUTexture *texture) {
+    if (texture == NULL) {
+        return true;
+    }
+    return volumes->info_peek == 1 &&
+        (btbh_gpu_scene_texture_info_peek(texture)->usage & SDL_GPU_TEXTUREUSAGE_SAMPLER) == 0u;
+}
+
+/* Since 0.45.1: BTBH_GPU_DEBUG_VOLUME_SLOTS's line, once a window: the froxel pass's pipeline and sampler count, each
+   slot's source, texture and (where it reads back) create info, the dispatch and the frame's controls. */
+static void btbh_gpu_scene_volume_say_slots(
+    BTBHGPUSceneVolumeRuntime *volumes,
+    uint32_t view_index,
+    const SDL_GPUComputePipeline *pipeline,
+    uint32_t sampler_count,
+    const SDL_GPUTextureSamplerBinding samplers[7],
+    const char *const names[7],
+    const BTBHVolumeFroxelUniforms *u,
+    uint32_t debug_slots
+) {
+    if (volumes->slots_said) {
+        return;
+    }
+    volumes->slots_said = true;
+    SDL_Log("BTBH_GPU_DEBUG_VOLUME_SLOTS=0x%x: view %u, froxel pipeline %p with %u samplers (churn %d, anchor %d, "
+        "shares %d), grid %ux%ux%u (records %u), controls 0x%x, history %d, info read-back %d",
+        (unsigned int)debug_slots, (unsigned int)view_index, (const void *)pipeline, (unsigned int)sampler_count,
+        volumes->churn_runs ? 1 : 0, volumes->anchor_texture != NULL ? 1 : 0, volumes->shares_runs ? 1 : 0,
+        (unsigned int)u->grid[0], (unsigned int)u->grid[1], (unsigned int)u->grid[2], (unsigned int)u->grid[3],
+        (unsigned int)u->controls[2], u->camera_position[3] > 0.5f ? 1 : 0, volumes->info_peek);
+    for (uint32_t slot = 0u; slot < 7u; ++slot) {
+        const SDL_GPUTexture *texture = samplers[slot].texture;
+        if (texture != NULL && volumes->info_peek == 1) {
+            const SDL_GPUTextureCreateInfo *info = btbh_gpu_scene_texture_info_peek(texture);
+            SDL_Log("BTBH_GPU_DEBUG_VOLUME_SLOTS: slot %u%s: %s, texture %p, sampler %p: type %d, format %d, "
+                "usage 0x%x, %ux%ux%u, %u levels, %d samples", (unsigned int)slot, slot < sampler_count ? "" :
+                " (not bound)", names[slot], (const void *)texture, (const void *)samplers[slot].sampler,
+                (int)info->type, (int)info->format, (unsigned int)info->usage, (unsigned int)info->width,
+                (unsigned int)info->height, (unsigned int)info->layer_count_or_depth, (unsigned int)info->num_levels,
+                (int)info->sample_count);
+        } else {
+            SDL_Log("BTBH_GPU_DEBUG_VOLUME_SLOTS: slot %u%s: %s, texture %p, sampler %p", (unsigned int)slot,
+                slot < sampler_count ? "" : " (not bound)", names[slot], (const void *)texture,
+                (const void *)samplers[slot].sampler);
+        }
+    }
+}
+
+/* Since 0.45.1: what a frame's volume passes would bind that can't be, as the log's words, after
+   btbh_gpu_scene_pack_volumes: a missing sampler, fallback, depth texture, FSR 3's reactive mask or apply pipeline; at
+   the grid's qualities a missing froxel or integrate pipeline, records' buffer or view's grid; and a texture a pass
+   samples that was made without SDL_GPU_TEXTUREUSAGE_SAMPLER (btbh_gpu_scene_volume_unsampled: SDL gives it no
+   sampling view, which reaches the driver as a null descriptor). NULL when nothing is wrong. The ensures make all of
+   it for a frame that draws, so words here mean a renderer bug: the frame draws without volumes
+   (BTBH_GPU_SCENE_VOLUME_FALLBACK_MISSING) instead of handing SDL, or past SDL's checks the driver, a null object.
+   BTBH_GPU_DEBUG_VOLUME_MISSING=1 pretends one on every frame that draws volumes (the fallback's smoke, and a check of
+   it on a device). */
+static const char *btbh_gpu_scene_volume_missing(
+    const BTBHGPUWindow *window,
+    const BTBHGPUSceneRuntime *runtime,
+    const BTBHGPUSceneFrameSetup *setup,
+    const BTBHGPUSceneViewFrame *view_frames,
+    uint32_t view_count,
+    uint32_t view_mask
+) {
+    const char *debug = SDL_getenv("BTBH_GPU_DEBUG_VOLUME_MISSING");
+    if (debug != NULL && debug[0] == '1') {
+        return "BTBH_GPU_DEBUG_VOLUME_MISSING pretends an object is missing";
+    }
+    const BTBHGPUSceneVolumeRuntime *volumes = &runtime->volumes;
+    const BTBHGPUSceneVolumes *setting = &window->volumes;
+    const bool grid = setup->volume_quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
+    if (volumes->linear_sampler == NULL || volumes->nearest_sampler == NULL || volumes->compare_sampler == NULL) {
+        return "a volume sampler is missing";
+    }
+    if (volumes->fallback_field == NULL) {
+        return "the fallback field is missing";
+    }
+    if (btbh_gpu_scene_volume_unsampled(volumes, runtime->depth_texture)) {
+        return "the depth texture the apply pass samples is missing or has no SAMPLER usage";
+    }
+    /* (The apply pass's form as the present asks it: FSR 3's reactive mask with the grid and a temporal frame.) */
+    const bool reactive = grid && setup->temporal_active;
+    if (reactive && runtime->reactive_texture == NULL) {
+        return "FSR 3's reactive mask is missing";
+    }
+    bool heightfield = false;
+    if (btbh_gpu_scene_volume_apply_runs(volumes, setup, reactive, &heightfield) == NULL) {
+        return grid ? "the apply pass's pipeline is missing" : "the analytic pass's pipeline is missing";
+    }
+    if (!grid) {
+        static const char *const analytic_names[5] = {
+            "the analytic pass's field 0 texture has no SAMPLER usage",
+            "the analytic pass's field 0 previous texture has no SAMPLER usage",
+            "the analytic pass's field 1 texture has no SAMPLER usage",
+            "the analytic pass's field 1 previous texture has no SAMPLER usage",
+            "the analytic pass's heightfield has no SAMPLER usage",
+        };
+        for (uint32_t field = 0u; field < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++field) {
+            if (btbh_gpu_scene_volume_unsampled(volumes,
+                    btbh_gpu_scene_volume_field_texture(volumes, setting->fields[field].texture))) {
+                return analytic_names[field * 2u];
+            }
+            if (btbh_gpu_scene_volume_unsampled(volumes,
+                    btbh_gpu_scene_volume_field_texture(volumes, setting->fields[field].previous_texture))) {
+                return analytic_names[field * 2u + 1u];
+            }
+        }
+        if (volumes->anchor_texture != NULL && btbh_gpu_scene_volume_unsampled(volumes, volumes->anchor_texture)) {
+            return analytic_names[4];
+        }
+        return NULL;
+    }
+    uint32_t sampler_count = 0u;
+    const bool global_cap = btbh_volume_global_cap(setting) > 0.0f;
+    if (btbh_gpu_scene_volume_froxel_runs(volumes, global_cap, &sampler_count) == NULL) {
+        return "the froxel pass's pipeline is missing";
+    }
+    if ((global_cap ? volumes->integrate_global_cap_pipeline : volumes->integrate_pipeline) == NULL) {
+        return "the integrate pass's pipeline is missing";
+    }
+    if (volumes->fallback_shadow == NULL) {
+        return "the fallback shadow is missing";
+    }
+    if (volumes->fallback_history == NULL) {
+        return "the fallback history is missing";
+    }
+    if (volumes->record_buffer == NULL) {
+        return "the records' buffer is missing";
+    }
+    for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VOLUME_RECORD_TRANSFERS; ++index) {
+        if (volumes->record_transfers[index] == NULL) {
+            return "a records' transfer buffer is missing";
+        }
+    }
+    static const char *const grid_names[BTBH_GPU_SCENE_MAX_VIEWS] = {
+        "view 0's grid is missing or has no SAMPLER usage", "view 1's grid is missing or has no SAMPLER usage",
+    };
+    static const char *const slot_names[BTBH_GPU_SCENE_MAX_VIEWS][7] = {
+        {
+            "view 0's froxel slot 0 (field 0's texture) is missing or has no SAMPLER usage",
+            "view 0's froxel slot 1 (field 0's previous texture) is missing or has no SAMPLER usage",
+            "view 0's froxel slot 2 (field 1's texture) is missing or has no SAMPLER usage",
+            "view 0's froxel slot 3 (field 1's previous texture) is missing or has no SAMPLER usage",
+            "view 0's froxel slot 4 (the last visibility) is missing or has no SAMPLER usage",
+            "view 0's froxel slot 5 (the sun map) is missing or has no SAMPLER usage",
+            "view 0's froxel slot 6 (the heightfield) is missing or has no SAMPLER usage",
+        },
+        {
+            "view 1's froxel slot 0 (field 0's texture) is missing or has no SAMPLER usage",
+            "view 1's froxel slot 1 (field 0's previous texture) is missing or has no SAMPLER usage",
+            "view 1's froxel slot 2 (field 1's texture) is missing or has no SAMPLER usage",
+            "view 1's froxel slot 3 (field 1's previous texture) is missing or has no SAMPLER usage",
+            "view 1's froxel slot 4 (the last visibility) is missing or has no SAMPLER usage",
+            "view 1's froxel slot 5 (the sun map) is missing or has no SAMPLER usage",
+            "view 1's froxel slot 6 (the heightfield) is missing or has no SAMPLER usage",
+        },
+    };
+    bool debug_set = false;
+    const uint32_t debug_slots = btbh_gpu_scene_volume_debug_slots(&debug_set);
+    for (uint32_t view_index = 0u; view_index < view_count && view_index < BTBH_GPU_SCENE_MAX_VIEWS; ++view_index) {
+        if ((view_mask & (1u << view_index)) == 0u) {
+            continue;
+        }
+        const BTBHGPUSceneVolumeView *view = &volumes->views[view_index];
+        if (btbh_gpu_scene_volume_unsampled(volumes, view->scatter) ||
+            btbh_gpu_scene_volume_unsampled(volumes, view->emission) ||
+            btbh_gpu_scene_volume_unsampled(volumes, view->visibility[0]) ||
+            btbh_gpu_scene_volume_unsampled(volumes, view->visibility[1]) ||
+            btbh_gpu_scene_volume_unsampled(volumes, view->integrated) ||
+            btbh_gpu_scene_volume_unsampled(volumes, view->local)) {
+            return grid_names[view_index];
+        }
+        SDL_GPUTextureSamplerBinding samplers[7];
+        const char *names[7];
+        btbh_gpu_scene_volume_froxel_samplers(volumes, setting, view_frames, view_index, debug_slots, samplers, names);
+        for (uint32_t slot = 0u; slot < sampler_count; ++slot) {
+            if (btbh_gpu_scene_volume_unsampled(volumes, samplers[slot].texture)) {
+                return slot_names[view_index][slot];
+            }
+        }
+    }
+    return NULL;
+}
+
+/* Since 0.45.1: the log's line for what btbh_gpu_scene_volume_missing found, once each in a row. */
+static void btbh_gpu_scene_volume_say_missing(BTBHGPUSceneVolumeRuntime *volumes, const char *missing) {
+    if (volumes->missing_said == missing) {
+        return;
+    }
+    volumes->missing_said = missing;
+    SDL_Log("BTBH volumes: %s, so the frame draws without volumes (BTBH_GPU_SCENE_VOLUME_FALLBACK_MISSING; a renderer "
+        "bug: please report it)", missing);
+}
+
 /* The grids: the records' upload, then per view drawing them the froxel pass and the integrate pass. False, with SDL's
    error set, when a pass failed.
    Since 0.19.1 nothing here is written with cycle true but the records' transfer buffer (one of the ring's, which a
@@ -18217,12 +18594,20 @@ static bool btbh_gpu_scene_encode_volume_grids(
     SDL_GPUCommandBuffer *command,
     BTBHGPUWindow *window,
     BTBHGPUSceneRuntime *runtime,
+    const BTBHGPUSceneFrameSetup *setup,
     const BTBHGPUSceneViewFrame *view_frames,
     uint32_t view_count,
     uint32_t view_mask
 ) {
     BTBHGPUSceneVolumeRuntime *volumes = &runtime->volumes;
     SDL_GPUDevice *device = window->device->gpu;
+    /* (Since 0.45.1 a missing object is refused before anything is recorded, though the present's
+       btbh_gpu_scene_volume_missing already turned such a frame's volumes off.) */
+    if (btbh_gpu_scene_volume_missing(window, runtime, setup, view_frames, view_count, view_mask) != NULL) {
+        return SDL_SetError("BTBH volumes: an object a grid pass binds is missing or can't be sampled");
+    }
+    bool debug_slots_set = false;
+    const uint32_t debug_slots = btbh_gpu_scene_volume_debug_slots(&debug_slots_set);
     uint32_t record_total = 0u;
     for (uint32_t view_index = 0u; view_index < view_count; ++view_index) {
         if ((view_mask & (1u << view_index)) != 0u) {
@@ -18264,18 +18649,12 @@ static bool btbh_gpu_scene_encode_volume_grids(
     /* (Since 0.33.0: a frame packed for the shares variants runs one: the churn variant's shares variant on a frame
        packed for the churn variants, with their slots and block; the pass's own shares variant otherwise, with its
        slots and block.) */
-    const bool shares = volumes->shares_runs;
+    /* (Since 0.45.1 the pass binds the samplers its pipeline was made with: btbh_gpu_scene_volume_froxel_runs.) */
     const bool churn = volumes->churn_runs;
     const bool anchor = volumes->anchor_texture != NULL;
-    SDL_GPUComputePipeline *froxel_pipeline = shares
-        ? (churn
-            ? (global_cap ? volumes->froxel_global_cap_churn_shares_pipeline : volumes->froxel_churn_shares_pipeline)
-            : (global_cap ? volumes->froxel_global_cap_shares_pipeline : volumes->froxel_shares_pipeline))
-        : (churn
-            ? (global_cap ? volumes->froxel_global_cap_churn_pipeline : volumes->froxel_churn_pipeline)
-            : (anchor
-                ? (global_cap ? volumes->froxel_global_cap_anchor_pipeline : volumes->froxel_anchor_pipeline)
-                : (global_cap ? volumes->froxel_global_cap_pipeline : volumes->froxel_pipeline)));
+    uint32_t froxel_sampler_count = 0u;
+    SDL_GPUComputePipeline *froxel_pipeline =
+        btbh_gpu_scene_volume_froxel_runs(volumes, global_cap, &froxel_sampler_count);
     SDL_GPUComputePipeline *integrate_pipeline =
         global_cap ? volumes->integrate_global_cap_pipeline : volumes->integrate_pipeline;
     for (uint32_t view_index = 0u; view_index < view_count; ++view_index) {
@@ -18299,25 +18678,15 @@ static bool btbh_gpu_scene_encode_volume_grids(
             return false;
         }
         SDL_GPUTextureSamplerBinding samplers[7];
-        SDL_zeroa(samplers);
-        for (uint32_t field = 0u; field < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++field) {
-            samplers[field * 2u].texture = btbh_gpu_scene_volume_field_texture(volumes, setting->fields[field].texture);
-            samplers[field * 2u].sampler = volumes->linear_sampler;
-            samplers[field * 2u + 1u].texture =
-                btbh_gpu_scene_volume_field_texture(volumes, setting->fields[field].previous_texture);
-            samplers[field * 2u + 1u].sampler = volumes->linear_sampler;
+        const char *slot_names[7];
+        btbh_gpu_scene_volume_froxel_samplers(volumes, setting, view_frames, view_index, debug_slots, samplers,
+            slot_names);
+        if (debug_slots_set) {
+            btbh_gpu_scene_volume_say_slots(volumes, view_index, froxel_pipeline, froxel_sampler_count, samplers,
+                slot_names, u, debug_slots);
         }
-        samplers[4].texture =
-            u->camera_position[3] > 0.5f ? view->visibility[view->visibility_index] : volumes->fallback_history;
-        samplers[4].sampler = volumes->linear_sampler;
-        samplers[5].texture = (u->controls[2] & BTBH_VOLUME_CONTROL_SHADOW) != 0u
-            ? view_frames[view_index].sun_map
-            : volumes->fallback_shadow;
-        samplers[5].sampler = volumes->compare_sampler;
-        samplers[6].texture = volumes->anchor_texture;
-        samplers[6].sampler = volumes->linear_sampler;
         SDL_BindGPUComputePipeline(pass, froxel_pipeline);
-        SDL_BindGPUComputeSamplers(pass, 0u, samplers, anchor ? 7u : 6u);
+        SDL_BindGPUComputeSamplers(pass, 0u, samplers, froxel_sampler_count);
         SDL_BindGPUComputeStorageBuffers(pass, 0u, &volumes->record_buffer, 1u);
         if (churn) {
             BTBHVolumeFroxelChurnUniforms block;
@@ -18333,12 +18702,14 @@ static bool btbh_gpu_scene_encode_volume_grids(
         } else {
             SDL_PushGPUComputeUniformData(command, 0u, u, (uint32_t)sizeof(*u));
         }
-        SDL_DispatchGPUCompute(
-            pass,
-            (u->grid[0] + BTBH_VOLUME_FROXEL_GROUP - 1u) / BTBH_VOLUME_FROXEL_GROUP,
-            (u->grid[1] + BTBH_VOLUME_FROXEL_GROUP - 1u) / BTBH_VOLUME_FROXEL_GROUP,
-            (u->grid[2] + BTBH_VOLUME_FROXEL_GROUP - 1u) / BTBH_VOLUME_FROXEL_GROUP
-        );
+        if ((debug_slots & BTBH_GPU_SCENE_VOLUME_DEBUG_NO_FROXEL_DISPATCH) == 0u) {
+            SDL_DispatchGPUCompute(
+                pass,
+                (u->grid[0] + BTBH_VOLUME_FROXEL_GROUP - 1u) / BTBH_VOLUME_FROXEL_GROUP,
+                (u->grid[1] + BTBH_VOLUME_FROXEL_GROUP - 1u) / BTBH_VOLUME_FROXEL_GROUP,
+                (u->grid[2] + BTBH_VOLUME_FROXEL_GROUP - 1u) / BTBH_VOLUME_FROXEL_GROUP
+            );
+        }
         SDL_EndGPUComputePass(pass);
         SDL_InsertGPUDebugLabel(command, view_index == 0u ? "BTBH Volume Integrate" : "BTBH Volume Integrate View 1");
         SDL_GPUStorageTextureReadWriteBinding integrated[2];
@@ -18363,12 +18734,14 @@ static bool btbh_gpu_scene_encode_volume_grids(
         SDL_BindGPUComputeSamplers(pass, 0u, inputs, global_cap ? 3u : 2u);
         const BTBHVolumeIntegrateUniforms *integrate = &volumes->integrate_uniforms[view_index];
         SDL_PushGPUComputeUniformData(command, 0u, integrate, (uint32_t)sizeof(*integrate));
-        SDL_DispatchGPUCompute(
-            pass,
-            (integrate->grid[0] + BTBH_VOLUME_INTEGRATE_GROUP - 1u) / BTBH_VOLUME_INTEGRATE_GROUP,
-            (integrate->grid[1] + BTBH_VOLUME_INTEGRATE_GROUP - 1u) / BTBH_VOLUME_INTEGRATE_GROUP,
-            1u
-        );
+        if ((debug_slots & BTBH_GPU_SCENE_VOLUME_DEBUG_NO_INTEGRATE_DISPATCH) == 0u) {
+            SDL_DispatchGPUCompute(
+                pass,
+                (integrate->grid[0] + BTBH_VOLUME_INTEGRATE_GROUP - 1u) / BTBH_VOLUME_INTEGRATE_GROUP,
+                (integrate->grid[1] + BTBH_VOLUME_INTEGRATE_GROUP - 1u) / BTBH_VOLUME_INTEGRATE_GROUP,
+                1u
+            );
+        }
         SDL_EndGPUComputePass(pass);
         volumes->encoded_passes += 2u;
     }
@@ -18394,20 +18767,29 @@ static bool btbh_gpu_scene_encode_volume_apply(
 ) {
     BTBHGPUSceneVolumeRuntime *volumes = &runtime->volumes;
     const bool grid = setup->volume_quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
-    const uint32_t form = setup->views_clipped
-        ? (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_VIEWS
-        : (reactive ? (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_REACTIVE : (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_PLAIN);
     /* (Since 0.29.0: an anchored field runs the analytic pass's anchor variant, the heightfield in its sixth slot and
        the anchor's block after the analytic block.) */
     /* (Since 0.32.0: a frame packed for the churn variants runs the analytic pass's churn variant, the same slots, its
        block the analytic block, the anchor's and the churn's.) */
+    /* (Since 0.45.1 the pipeline is btbh_gpu_scene_volume_apply_runs's, and a variant that samples the heightfield is
+       bound its six samplers, the sixth the fallback field without an anchor; a missing pipeline or texture is refused
+       before the pass, though the present's btbh_gpu_scene_volume_missing already turned such a frame's volumes
+       off.) */
     const bool analytic_churn = !grid && volumes->churn_runs;
     const bool analytic_anchor = !grid && volumes->anchor_texture != NULL;
-    SDL_GPUGraphicsPipeline *pipeline = grid
-        ? volumes->apply_pipelines[form]
-        : (analytic_churn
-            ? volumes->analytic_churn_pipelines[form]
-            : (analytic_anchor ? volumes->analytic_anchor_pipelines[form] : volumes->analytic_pipelines[form]));
+    bool heightfield = false;
+    SDL_GPUGraphicsPipeline *pipeline = btbh_gpu_scene_volume_apply_runs(volumes, setup, reactive, &heightfield);
+    if (pipeline == NULL || runtime->depth_texture == NULL || (reactive && runtime->reactive_texture == NULL) ||
+        volumes->linear_sampler == NULL || volumes->nearest_sampler == NULL || volumes->fallback_field == NULL) {
+        return SDL_SetError("BTBH volumes: an object the apply pass binds is missing");
+    }
+    for (uint32_t view_index = 0u; grid && view_index < view_count && view_index < BTBH_GPU_SCENE_MAX_VIEWS;
+            ++view_index) {
+        if ((view_mask & (1u << view_index)) != 0u &&
+            (volumes->views[view_index].integrated == NULL || volumes->views[view_index].local == NULL)) {
+            return SDL_SetError("BTBH volumes: a grid the apply pass samples is missing");
+        }
+    }
     SDL_InsertGPUDebugLabel(command, setup->views_clipped ? "BTBH Volume Apply Views" : "BTBH Volume Apply");
     SDL_GPUColorTargetInfo targets[2];
     SDL_zeroa(targets);
@@ -18448,8 +18830,8 @@ static bool btbh_gpu_scene_encode_volume_apply(
                 samplers[2u + field * 2u].sampler = volumes->linear_sampler;
             }
             sampler_count = 5u;
-            if (analytic_anchor) {
-                samplers[5].texture = volumes->anchor_texture;
+            if (heightfield) {
+                samplers[5].texture = analytic_anchor ? volumes->anchor_texture : volumes->fallback_field;
                 samplers[5].sampler = volumes->linear_sampler;
                 sampler_count = 6u;
             }
@@ -19022,6 +19404,7 @@ static bool btbh_gpu_scene_encode_prepass(
             view_frame->clip_plane,
             view_frame->sun_matrix,
             view_frame->spot_matrix,
+            view_frame->spot_empty,
             &uniforms,
             &fragment_uniforms
         );
@@ -21742,6 +22125,11 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         "BTBH Shadow Local View 1"
     };
     uint32_t active_shadow_ordinal = 0u;
+    /* Since 0.45.1: the spot maps (by slot) that had no caster to draw (btbh_gpu_scene_spot_map_has_casters).
+       BTBH_GPU_DEBUG_EMPTY_SPOT_PASS=1 draws their empty passes as 0.45.0 did (to reproduce the driver's crash). */
+    bool spot_empty[2] = {false, false};
+    const char *empty_spot_pass = SDL_getenv("BTBH_GPU_DEBUG_EMPTY_SPOT_PASS");
+    const bool keep_empty_spot_pass = empty_spot_pass != NULL && empty_spot_pass[0] == '1';
     const uint64_t shadow_started_ticks = SDL_GetTicksNS();
     for (uint32_t shadow_map = 0u;
          shadow_map < 5u;
@@ -21784,6 +22172,14 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             runtime->shadow_frame_serial % shadow_update_period ==
                 update_phase;
         if (!should_update) {
+            continue;
+        }
+        /* (Since 0.45.1: a spot or omni map without a caster draws no pass, and isn't ready, so that the next frame
+           with one draws it whatever the update period.) */
+        if (shadow_index == BTBH_GPU_SCENE_SHADOW_SPOT && !keep_empty_spot_pass &&
+            !btbh_gpu_scene_spot_map_has_casters(batches, batch_count, spot_casters[shadow_slot])) {
+            *retained_ready = 0u;
+            spot_empty[shadow_slot] = true;
             continue;
         }
         SDL_InsertGPUDebugLabel(
@@ -21912,6 +22308,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         frame->spot_map = frame->spot_slot != 0u
             ? runtime->view_shadow_textures[1]
             : runtime->directional_shadow_textures[2];
+        frame->spot_empty = spot_empty[frame->spot_slot];
         frame->transmittance_map = frame->sun_slot != 0u
             ? runtime->view_particle_transmittance_texture
             : runtime->particle_transmittance_texture;
@@ -22054,6 +22451,16 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         }
         if (volume_frame.view_mask == 0u || volume_frame.empty) {
             setup.volumes_active = false;
+        } else {
+            /* (Since 0.45.1: a frame whose passes would bind a missing object draws as a frame without volumes, the
+               log naming it once, rather than hand SDL or the driver a null object.) */
+            const char *missing = btbh_gpu_scene_volume_missing(window, runtime, &setup, view_frames, view_count,
+                volume_frame.view_mask);
+            if (missing != NULL) {
+                btbh_gpu_scene_volume_say_missing(&runtime->volumes, missing);
+                volume_frame.missing = true;
+                setup.volumes_active = false;
+            }
         }
     }
     const bool volumes_active = setup.volumes_active;
@@ -22061,7 +22468,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     const uint8_t volume_in_mode = volumes_active ? setup.volume_in_mode : (uint8_t)BTBH_VOLUME_IN_NONE;
     const bool volume_grids = volumes_active && setup.volume_quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
     if (volume_grids &&
-        !btbh_gpu_scene_encode_volume_grids(command, window, runtime, view_frames, view_count,
+        !btbh_gpu_scene_encode_volume_grids(command, window, runtime, &setup, view_frames, view_count,
             volume_frame.view_mask)) {
         btbh_gpu_scene_cancel_submission(window, command);
         free(bone_offsets);
@@ -23168,6 +23575,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             view_frame->clip_plane,
             view_frame->sun_matrix,
             view_frame->spot_matrix,
+            view_frame->spot_empty,
             &uniforms,
             &fragment_uniforms
         );
@@ -25141,6 +25549,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 silhouette_view->clip_plane,
                 silhouette_view->sun_matrix,
                 silhouette_view->spot_matrix,
+                silhouette_view->spot_empty,
                 &silhouette_uniforms,
                 &silhouette_fragment_uniforms
             );
@@ -25368,13 +25777,18 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 (btbh_volume_media_show(&window->volumes, window->volumes.quality) ||
                     btbh_gpu_scene_volume_list_shows(window, window->volumes.quality));
             volume_report->quality = device_empty ? (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC : 0u;
-            volume_report->fallback_reason = device_empty
-                ? (uint8_t)BTBH_GPU_SCENE_VOLUME_FALLBACK_DEVICE
-                : (volume_frame.empty
-                    ? (uint8_t)BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY
-                    : (volume_frame.orthographic
-                        ? (uint8_t)BTBH_GPU_SCENE_VOLUME_FALLBACK_ORTHOGRAPHIC
-                        : (radiance_cascades_debug_output ? (uint8_t)BTBH_GPU_SCENE_VOLUME_FALLBACK_DEBUG_VIEW : 0u)));
+            /* (Since 0.45.1 a frame whose passes missed an object says MISSING, with quality OFF.) */
+            volume_report->fallback_reason = volume_frame.missing
+                ? (uint8_t)BTBH_GPU_SCENE_VOLUME_FALLBACK_MISSING
+                : (device_empty
+                    ? (uint8_t)BTBH_GPU_SCENE_VOLUME_FALLBACK_DEVICE
+                    : (volume_frame.empty
+                        ? (uint8_t)BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY
+                        : (volume_frame.orthographic
+                            ? (uint8_t)BTBH_GPU_SCENE_VOLUME_FALLBACK_ORTHOGRAPHIC
+                            : (radiance_cascades_debug_output
+                                ? (uint8_t)BTBH_GPU_SCENE_VOLUME_FALLBACK_DEBUG_VIEW
+                                : 0u))));
             volume_report->volumes_culled = window->volumes.volume_count;
             volume_report->cpu_encode_milliseconds = volume_frame.empty ? volume_encode_milliseconds : 0.0;
         }
@@ -25453,7 +25867,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             view_report->sun_map = shadow_enabled[0] != 0u
                 ? (frame->sun_slot != 0u ? view_index : 0u)
                 : UINT32_MAX;
-            view_report->spot_map = shadow_enabled[2] != 0u
+            view_report->spot_map = shadow_enabled[2] != 0u && !frame->spot_empty
                 ? (frame->spot_slot != 0u ? view_index : 0u)
                 : UINT32_MAX;
             view_report->cpu_opaque_order_milliseconds = frame->order_milliseconds;
@@ -26678,6 +27092,11 @@ SDL_GPUTexture *btbh_gpu_window_scene_volume_visibility(BTBHGPUWindow *window, u
 uint32_t btbh_gpu_window_scene_volume_passes(BTBHGPUWindow *window) {
     BTBHGPUSceneRuntime *runtime = window != NULL ? window->scene_runtime : NULL;
     return runtime != NULL ? runtime->volumes.encoded_passes : 0u;
+}
+
+int btbh_gpu_window_scene_volume_info_peek(BTBHGPUWindow *window) {
+    BTBHGPUSceneRuntime *runtime = window != NULL ? window->scene_runtime : NULL;
+    return runtime != NULL ? runtime->volumes.info_peek : 0;
 }
 
 uint32_t btbh_gpu_window_scene_volume_variant(BTBHGPUWindow *window) {

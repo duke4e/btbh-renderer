@@ -1218,6 +1218,9 @@ SDL_GPUTexture *btbh_gpu_window_scene_volume_visibility(BTBHGPUWindow *window, u
    analytic pass) the window's last frame encoded; 0 on a frame that drew none, an empty one included, and where the
    window has no runtime. */
 uint32_t btbh_gpu_window_scene_volume_passes(BTBHGPUWindow *window);
+/* Since 0.45.1, for the smokes: whether the volumes read SDL's texture create info back (1), can't (2), or haven't
+   looked yet (0, also where the window has no runtime). */
+int btbh_gpu_window_scene_volume_info_peek(BTBHGPUWindow *window);
 /* RFC 0029 (since 0.32.0), for the smokes: which variant of the froxel or analytic pass the window's last packed frame
    ran: 0 the pass without one, 1 the anchor variant (0.29.0), 2 the churn variant; since 0.33.0 (RFC 0030) 3 the froxel
    pass's shares variant (production_volume_froxel_shares.comp or its global-cap twin) and 4 its churn and shares
