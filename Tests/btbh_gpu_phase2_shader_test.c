@@ -454,7 +454,7 @@ static int check_cel_files(void)
     return 1;
 }
 
-/* RFC 0037 (0.44.0): the soft fade's block in fragment slot 3 of the six _soft twins of the plain and cascades scene
+/* RFC 0037 (0.45.0): the soft fade's block in fragment slot 3 of the six _soft twins of the plain and cascades scene
    files (four uniform blocks, SoftFade with soft_fade_options; the samplers of the file they twin, the scene's distance
    in the world detail's albedo slot), and in none of the files they twin (three blocks, as 0.43.0's). */
 static int check_soft_files(void)

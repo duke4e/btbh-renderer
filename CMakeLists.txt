@@ -520,7 +520,7 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_tilt_shift_hdr_cel.frag|fragment"
         "production_hbao_resolve_cel.frag|fragment"
         "production_ssao_resolve_cel.frag|fragment"
-        # The soft fade beyond the fast unlit shader (RFC 0037, since 0.44.0, BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE):
+        # The soft fade beyond the fast unlit shader (RFC 0037, since 0.45.0, BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE):
         # the six plain and cascades scene fragment shaders with BTBH_SOFT_FADE, which a REFRACT batch with the bit
         # draws with, and a batch of the fast unlit kind with it that the cascades' scene shader draws. Every other file
         # keeps its bytes. All six make metallibs.
@@ -607,7 +607,7 @@ if(BTBH_BUILD_GPU_SPIKE)
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_model.frag.hlsl"
             )
         endif()
-        # RFC 0037 (0.44.0): the soft fade's six _soft twins, built from its source with BTBH_SOFT_FADE (not the fast
+        # RFC 0037 (0.45.0): the soft fade's six _soft twins, built from its source with BTBH_SOFT_FADE (not the fast
         # unlit shader's _soft files, which its own rules take).
         if(_shader_name MATCHES "^production_model(_rc)?(_2d_shadows|_unshadowed)?_soft\\.frag$")
             list(

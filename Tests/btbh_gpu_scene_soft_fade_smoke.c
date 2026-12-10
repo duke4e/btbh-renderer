@@ -1,5 +1,5 @@
 /* 0.27.1: the soft fade on the fast unlit shader (BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE), rendered and read back (hidden
- * windows, a debug device); since 0.44.0 (RFC 0037) on the scene files' _soft twins too.
+ * windows, a debug device); since 0.45.0 (RFC 0037) on the scene files' _soft twins too.
  *
  * A card (a quad billboard facing the camera) stands through a floor, seen from above. Each blend and the fog keep a
  * fragment's light linear in its fade, so per pixel the fade shows as f_got = (L_flagged - L_floor) / (L_card - L_floor)
@@ -15,7 +15,7 @@
  *   pixels, on a flat world and on one bent by world_curvature (where SOFT_PARTICLE's, from the flat position, drifts).
  * - Where the bit does nothing, to the byte as without it: x 0; a lit batch, a SOFT_PARTICLE one and an opaque one with
  *   the bit. Under additive cascades with KEEP_HBAO (the fast unlit shader) it fades.
- * - RFC 0037 (0.44.0), the scene files' six _soft twins: a REFRACT card (a refraction that bends nothing, tinted; its
+ * - RFC 0037 (0.45.0), the scene files' six _soft twins: a REFRACT card (a refraction that bends nothing, tinted; its
  *   fade in surface_parameters1.w) without the cascades and under non-additive ones, with no shadow, the sun's and the
  *   sun's with an omni; a KEEP_CASCADES_LOOK card under additive cascades with KEEP_HBAO (each blend, each shadow) and
  *   a card under non-additive cascades: each within 0.04 of the CPU's share, whole and off-card pixels to the byte as
@@ -90,7 +90,7 @@
 #error "BTBH_GPU_SCENE_HAS_SOFT_FADE is defined with BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE (0.27.1)"
 #endif
 #if !defined(BTBH_GPU_SCENE_HAS_SCENE_SOFT_FADE)
-#error "BTBH_GPU_SCENE_HAS_SCENE_SOFT_FADE is defined with the scene files' _soft twins (RFC 0037, 0.44.0)"
+#error "BTBH_GPU_SCENE_HAS_SCENE_SOFT_FADE is defined with the scene files' _soft twins (RFC 0037, 0.45.0)"
 #endif
 
 static const char *const shader_names[11] = {
@@ -1244,7 +1244,7 @@ static void check_ignored(SmokeWindow *smoke) {
 
 /* ------------------------------------------------------------------------------------ the scene files' twins */
 
-/* RFC 0037 (0.44.0): the batches the scene shader draws with the bit fade too, from its _soft twins, with the fast
+/* RFC 0037 (0.45.0): the batches the scene shader draws with the bit fade too, from its _soft twins, with the fast
    unlit shader's curve: a REFRACT card (its fade in surface_parameters1.w; a refraction that bends nothing, tinted, so
    the fade shows as for straight alpha), without the cascades and under non-additive ones, with no shadow, the sun's
    and the sun's with an omni (the six files); an unlit see-through card with KEEP_CASCADES_LOOK under additive

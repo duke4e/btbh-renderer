@@ -192,7 +192,7 @@ int main(void) {
     refracting.blend_mode = BTBH_GPU_SCENE_BLEND_ALPHA;
     refracting.surface_parameters1[3] = 1.0f;
     assert(!btbh_gpu_scene_refraction_valid(&refracting));
-    /* RFC 0037 (0.44.0): with the soft fade's bit, w is its distance (any finite value: 0 or less fades nothing). */
+    /* RFC 0037 (0.45.0): with the soft fade's bit, w is its distance (any finite value: 0 or less fades nothing). */
     refracting.flags2 = (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE;
     assert(btbh_gpu_scene_refraction_valid(&refracting));
     refracting.surface_parameters1[3] = -2.0f;

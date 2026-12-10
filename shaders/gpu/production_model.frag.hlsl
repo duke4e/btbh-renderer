@@ -104,7 +104,7 @@
 #if BTBH_CEL && (BTBH_LEAN || BTBH_WATER_FLOW)
 #error "the cel look is the full files' (RFC 0036): no lean or _flow file"
 #endif
-// RFC 0037 (since 0.44.0, BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE beyond the fast unlit shader): the soft fade, in the
+// RFC 0037 (since 0.45.0, BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE beyond the fast unlit shader): the soft fade, in the
 // six _soft twins of the plain and cascades files only (BTBH_SOFT_FADE 1), which a REFRACT batch with the bit draws
 // with, and a batch of the fast unlit kind with it that the cascades' scene shader draws (KEEP_CASCADES_LOOK under
 // KEEP_HBAO, or cascades without KEEP_HBAO), in a frame with the _cel twins too (the transparent and refraction passes
