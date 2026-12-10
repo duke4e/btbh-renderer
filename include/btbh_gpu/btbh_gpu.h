@@ -708,7 +708,9 @@ typedef enum BTBHGPUSceneSurfaceVariant {
      *   times this, in pixels at 1080: a ring with outward normals makes a shockwave), w reserved (0); with
      *   BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE (since 0.45.0, RFC 0037) w is the soft fade's distance (render
      *   units over which the refraction fades out where it meets the opaque scene behind it; 0 or less none):
-     *   its alpha, so the scene shows undisplaced there, and its share of FSR 3's reactive mask. */
+     *   its alpha, so the scene shows undisplaced there, and its share of FSR 3's reactive mask. With w above 0 it
+     *   draws from a _soft twin, whose missing file fails the present or prewarm naming it; prewarm a copy with the
+     *   bit and w (see that bit). */
     BTBH_GPU_SCENE_SURFACE_REFRACT = 10,
     /* A see-through surface lit per pixel, for smoke, dust and steam (RFC 0013, since 0.11.0). Drawn in the
      * transparent pass with production_particle_lit.frag (its _2d_shadows or _unshadowed sibling by the frame's
@@ -1744,10 +1746,10 @@ enum {
      *   KEEP_HBAO, outside the cascades' debug views. Everywhere else it changes nothing: without the cascades (the
      *   fast unlit shader, as before), under cascades that aren't additive or without KEEP_HBAO (the scene shader
      *   already), and on opaque or lit batches.
-     * - The batch takes the pipeline it takes under the cascades without KEEP_HBAO: no new one, and
-     *   btbh_gpu_window_scene_prewarm makes it for a batch with the bit. Needs no new shader. With
-     *   BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE (since 0.45.0, RFC 0037) it fades, from that shader's _soft twin: see
-     *   that bit. */
+     * - Without BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE the batch takes the pipeline it takes under the cascades without
+     *   KEEP_HBAO: no new one, and btbh_gpu_window_scene_prewarm makes it for a batch with the bit; no new shader.
+     *   With it (its surface_parameters0.x above 0; since 0.45.0, RFC 0037) it fades, from that shader's _soft twin,
+     *   on a pipeline of its own: prewarm a copy with both bits, as that bit says. */
     BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK = 1u << 0,
     /* RFC 0019 (lit volumes, btbh_gpu_window_scene_set_volumes): a transparent batch takes the volumes in front of it at
      * its own depth instead of drawing over them (v2's lit smoke and flamethrower and plasma puffs; its shots,
@@ -1944,12 +1946,25 @@ enum {
      *   (production_model[_rc][_2d_shadows|_unshadowed]_soft.frag, the one the frame's shadows and cascades pick,
      *   beside the host's fragment shader; in a frame with the cel look's _cel twins too, whose look the transparent
      *   and refraction passes don't take), on pipelines of their own that the first such batch or a prewarm with one
-     *   makes. A host without them: those batches draw as without the bit, to the byte, with one warning in SDL's log
-     *   naming the file, as above. Not in a lean frame (the lean files have no twin), and a batch with a water flow
-     *   still refuses the bit.
+     *   makes. Only a batch whose distance is above 0 takes a twin (at 0 or less it draws, and prewarms, as without
+     *   the bit).
+     *   - Prewarm a copy of each such batch as the frames draw it: a keep-look card with both this bit and
+     *     KEEP_CASCADES_LOOK (and its distance) under the cascades it draws in, a refraction with the bit and w. A
+     *     prewarm copy without them makes only the pipeline the batch had before 0.45.0, and the first frame that
+     *     draws the batch makes its twin's (one pipeline and two shaders: a hitch).
+     *   - A missing twin (shaders from before 0.45.0, a build or package that leaves the six out, or a folder whose
+     *     path is too long to name them): a REFRACT batch fails the present or prewarm, naming the file (no renderer
+     *     before 0.45.0 draws a flagged REFRACT with w set, so only a packaging error gets there). An unlit see-through
+     *     batch (v2 set the bit on its keep-look cards before the twins) draws as without the bit, to the byte, with no
+     *     distance pass for it; one error in SDL's log for each missing file (category RENDER at ERROR, which SDL
+     *     shows by default) names it and says to build the shaders from 0.45.0, and the call's
+     *     BTBHGPUSceneReport.soft_fade_fallback_count counts the batch.
+     *   - Not in a lean frame (the lean files have no twin: such a batch draws there as without the bit), and a batch
+     *     with a water flow still refuses the bit.
      * - Elsewhere the bit is silently ignored and the batch draws, and prewarms, as without it: a lit batch, a surface
      *   variant other than FX_CARD and REFRACT (SOFT_PARTICLE and LIT_PARTICLE have their own fade), a batch the
-     *   opaque pass draws, a world detail with a texture or a table with map_layers, and a lean frame's batches.
+     *   opaque pass draws, a world detail with a texture or a table with map_layers, and, in a lean frame, a batch a
+     *   scene file's _soft twin would draw (the fast unlit shader's and the FX cards' fades work in lean frames too).
      *   The run key compares it, so a flagged batch never continues an unflagged one's run.
      * - It draws with production_model_unlit_soft.frag (production_model_unlit_soft_volumes.frag with IN_VOLUMES on a
      *   frame with volumes), beside the host's fast unlit shader, on pipelines of their own, made by the first such
@@ -3025,7 +3040,14 @@ typedef struct BTBHGPUSceneReport {
        sources the frame drew in any view, after skipping and culling (btbh_gpu_window_scene_set_distortion); 0 when no
        distortion pass ran. */
     uint8_t distortion_sources_drawn;
-    uint8_t upscale_reserved[2];
+    /* RFC 0037 (since 0.45.0, in the byte that was upscale_reserved[0], so the report keeps its size): the batches of
+       the call (a present's or a prewarm's) with BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE that would draw with a scene
+       file's _soft twin (an unlit see-through batch the cascades' scene shader draws, its distance above 0) and drew,
+       or were prewarmed, as without the bit because that twin's file is missing; at most 255 (a call that prepares a
+       batch twice, as a prewarm with both cel variants does, counts it twice). 0: every twin the call's batches take
+       was there (and from a core before 0.45.0). A REFRACT batch's missing twin fails the call instead. */
+    uint8_t soft_fade_fallback_count;
+    uint8_t upscale_reserved[1];
     /* Since 0.19.1, in what was the report's tail padding (it keeps its 560 bytes on 64-bit), asked for by Be The Bullet
        Hell v2: in a prewarm's report (btbh_gpu_window_scene_prewarm, _prewarm_views, _prewarm_render_to_target and its
        _view form), the GPU objects the call made: graphics and compute pipelines, samplers, textures and buffers (not

@@ -49,9 +49,13 @@ _Static_assert(offsetof(BTBHGPUSceneDistortionSource, flags) == 56u, "flags");
 _Static_assert(offsetof(BTBHGPUSceneDistortionSource, reserved) == 60u, "reserved");
 _Static_assert(offsetof(BTBHGPUSceneReport, distortion_sources_drawn) == offsetof(BTBHGPUSceneReport, upscale_mode) + 1u,
     "distortion_sources_drawn takes upscale_reserved[0]");
-_Static_assert(offsetof(BTBHGPUSceneReport, upscale_reserved) == offsetof(BTBHGPUSceneReport, upscale_mode) + 2u,
-    "two reserved bytes stay");
-_Static_assert(sizeof(((BTBHGPUSceneReport *)0)->upscale_reserved) == 2u, "upscale_reserved[2]");
+/* RFC 0037 (0.45.0): soft_fade_fallback_count takes the next byte (upscale_reserved[0] since 0.18.0). */
+_Static_assert(
+    offsetof(BTBHGPUSceneReport, soft_fade_fallback_count) == offsetof(BTBHGPUSceneReport, upscale_mode) + 2u,
+    "soft_fade_fallback_count takes the next reserved byte");
+_Static_assert(offsetof(BTBHGPUSceneReport, upscale_reserved) == offsetof(BTBHGPUSceneReport, upscale_mode) + 3u,
+    "one reserved byte stays");
+_Static_assert(sizeof(((BTBHGPUSceneReport *)0)->upscale_reserved) == 1u, "upscale_reserved[1]");
 _Static_assert(BTBH_GPU_SCENE_POST_DISTORTION == 8u, "the post flag is bit 3");
 _Static_assert(BTBH_GPU_SCENE_MAX_DISTORTION_SOURCES == 4u * BTBH_DISTORTION_SOURCES_PER_DRAW, "four draws a view");
 _Static_assert(sizeof(BTBHDistortionRecord) == 64u, "a record is four float4");
@@ -81,7 +85,7 @@ typedef struct OldReport {
 } OldReport;
 _Static_assert(sizeof(OldReport) == sizeof(BTBHGPUSceneReport), "the report keeps its size");
 #if UINTPTR_MAX == 0xffffffffffffffffu
-/* 0.19.1: prewarm_created_count in what was the tail padding, after the two reserved bytes; still 560 bytes. */
+/* 0.19.1: prewarm_created_count in what was the tail padding, after the upscale bytes; still 560 bytes. */
 _Static_assert(offsetof(BTBHGPUSceneReport, prewarm_created_count) == 556u, "prewarm_created_count at 556");
 _Static_assert(sizeof(BTBHGPUSceneReport) == 560u, "the report is 560 bytes on 64-bit");
 #endif
