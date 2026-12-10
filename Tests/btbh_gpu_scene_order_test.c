@@ -29,8 +29,9 @@ _Static_assert(offsetof(BTBHGPUSceneGeometryBatch, ssao_mode) == 252u, "ssao_mod
 _Static_assert(offsetof(BTBHGPUSceneGeometryBatch, flags) == 253u, "flags is the old ssao_reserved[0]");
 /* 0.12.0: the batch flags' second byte is the old ssao_reserved[0] (254); the last byte stays reserved. */
 _Static_assert(offsetof(BTBHGPUSceneGeometryBatch, flags2) == 254u, "flags2 is the old ssao_reserved[0]");
-_Static_assert(offsetof(BTBHGPUSceneGeometryBatch, ssao_reserved) == 255u, "the last byte stays reserved");
-_Static_assert(sizeof(((BTBHGPUSceneGeometryBatch *)0)->ssao_reserved) == 1u, "one reserved byte is left");
+/* 0.45.0: the third byte is the last one, the old ssao_reserved[0] (255). */
+_Static_assert(offsetof(BTBHGPUSceneGeometryBatch, flags3) == 255u, "flags3 is the old ssao_reserved[0]");
+_Static_assert(sizeof(((BTBHGPUSceneGeometryBatch *)0)->flags3) == 1u, "flags3 is one byte");
 /* RFC 0008 appends world_detail after 0.5.0's 264 bytes; dug_by keeps its place. */
 _Static_assert(offsetof(BTBHGPUSceneGeometryBatch, world_detail) == 264u, "world_detail is appended at 264");
 /* RFC 0009 phase 2 (0.8.0) appends world_detail_table after 0.6.0's and 0.7.0's 272 bytes. */
@@ -460,7 +461,7 @@ _Static_assert(sizeof(BTBHGPUSceneFrameCopiesDesc) == 32u && offsetof(BTBHGPUSce
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 296u, "the batch keeps its size (0.31.0: 288; 296 since 0.43.0)");
 _Static_assert(offsetof(BTBHGPUSceneGeometryBatch, flags2) == 254u &&
-    offsetof(BTBHGPUSceneGeometryBatch, ssao_reserved) == 255u, "flags2 and the last spare byte keep their places");
+    offsetof(BTBHGPUSceneGeometryBatch, flags3) == 255u, "flags2 and flags3 (the last spare byte) keep their places");
 #endif
 
 /* 0.23.0: the sun's tent through comparison taps is the shadow filter's third value, in the byte that was there. */
@@ -692,7 +693,7 @@ static const RunField run_fields[] = {
     RUN_FIELD(ssao_mode, false),
     RUN_FIELD(flags, false),
     RUN_FIELD(flags2, false),
-    RUN_FIELD(ssao_reserved, false),
+    RUN_FIELD(flags3, false),
     RUN_FIELD(dug_by, false),
     RUN_FIELD(world_detail, false),
     RUN_FIELD(world_detail_table, false),

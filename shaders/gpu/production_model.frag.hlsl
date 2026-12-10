@@ -358,8 +358,10 @@ cbuffer SurfaceCover : register(b3, space3)
     float4 cel_tint;
     // x the ambient's gradient, y its reflection, z the AO steps (0 none), w the rim's softness
     float4 cel_ambient;
-    // xyz the rim's colour times its strength, w its width
+    // xyz the rim's colour times its strength (times the sun's share, RFC 0036's decision 26), w its width
     float4 cel_rim;
+    // (Since 0.45.0.) x the hard highlight's knee, specular_roughness^4 (decision 24), yzw 0
+    float4 cel_options;
 #endif
 };
 #endif
@@ -3271,6 +3273,11 @@ float3 btbh_rain_ripples(FragmentInput input)
 // street. Only level faces get wet: the face normal from the position's derivatives, as the surface detail
 // takes it (the interpolated normal does not say which way the ground faces). The facade's (patterns 3 and 7)
 // steep faces turn a shade darker and semi-gloss instead. Returns the wet roughness.
+#if BTBH_CEL
+// RFC 0036's decision 24 (0.45.0): the share of the surface the wetness took (its roughness's lerp weight), which keeps
+// its GGX lobe under the cel look's hard highlight (btbh_cel_light); 0 dry.
+static float btbh_cel_wet = 0.0f;
+#endif
 float apply_surface_wetness(
     FragmentInput input,
     inout float4 albedo,
@@ -3293,6 +3300,9 @@ float apply_surface_wetness(
         // Walls darken a little and turn semi-gloss, the steep faces most.
         const float wall_wet = wetness * 0.5f * (1.0f - level);
         albedo.rgb *= lerp(1.0f, 0.85f, wall_wet);
+#if BTBH_CEL
+        btbh_cel_wet = wall_wet;
+#endif
         return lerp(roughness, 0.3f, wall_wet);
     }
     const float up = saturate((level - 0.6f) * 2.5f);
@@ -3303,6 +3313,9 @@ float apply_surface_wetness(
     );
     const float wet = wetness * up * lerp(0.6f, 1.0f, puddle);
     albedo.rgb *= lerp(1.0f, 0.7f, wet);
+#if BTBH_CEL
+    btbh_cel_wet = wet;
+#endif
     return lerp(roughness, lerp(0.22f, 0.06f, puddle), wet);
 }
 
@@ -3528,6 +3541,8 @@ void apply_cover(
 // work up to the view is shared; from there btbh_cel_shade draws the lit path's light in the look's terms, and the lit
 // path after the branch is untouched. src/gpu/btbh_gpu_cel.h has the band's and the steps' arithmetic for the tests.
 static const uint btbh_cel_draw_bit = 2048u;
+// (0.45.0, decision 25: with bit 11 only) BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL: the band normal is the face's.
+static const uint btbh_cel_face_normal_bit = 4096u;
 static const uint btbh_cel_bands = 1u;
 static const uint btbh_cel_hard_shadows = 2u;
 static const uint btbh_cel_shadow_tint = 4u;
@@ -3574,11 +3589,33 @@ float btbh_cel_steps(float value)
     return clamped > 0.0f ? max(floor(clamped * steps + 0.5f), 1.0f) / steps : 0.0f;
 }
 
+// The GGX lobe evaluate_directional_light draws (its specular, with what the light keeps inside the band).
+float3 btbh_cel_ggx(
+    float normal_dot_light,
+    float normal_dot_view,
+    float normal_dot_half,
+    float light_dot_half,
+    float alpha,
+    float3 f0,
+    float band_visibility,
+    float3 radiance
+)
+{
+    const float distribution = distribution_ggx(normal_dot_half, alpha);
+    const float geometry = geometry_ggx(normal_dot_light, normal_dot_view, alpha);
+    const float f90 = saturate(50.0f * f0.g);
+    const float3 fresnel = f0 + (f90 - f0) * schlick_fresnel(light_dot_half);
+    return normal_dot_light * distribution * fresnel * geometry * legacy_default_light_specular * band_visibility *
+        radiance;
+}
+
 // One light's diffuse and specular in the look's terms. The diffuse: BANDS, the diffuse colour times the band of
 // N.L x band_visibility at the band's normal (Disney's retro-reflection terms dropped); else
 // evaluate_directional_light's. The specular: SPECULAR, specular_strength x F0 where the GGX lobe over its peak passes
-// the threshold, times the light's band position (no highlight where the light doesn't reach); else
-// evaluate_directional_light's lobe. band_visibility:
+// the threshold, times the light's band position (no highlight where the light doesn't reach), and since 0.45.0
+// (decision 24) times the lobe's peak over the knee's, min(1, cel_options.x / alpha^2), so a rough surface's is
+// fainter, and toward the GGX lobe by the surface's wet share (btbh_cel_wet), so a wet street keeps its sheen at any
+// strength; else evaluate_directional_light's lobe. band_visibility:
 // what the light keeps inside the band (the sun's shadow, particles and clouds); visibility: outside it (a falloff, the
 // spot's or the fill's shadow). position: the band position (without BANDS, saturate(N.L) x band_visibility); with
 // keep_position whatever the light's energy (at 0 too), so SHADOW_TINT, which follows the sun's, doesn't jump when the
@@ -3653,19 +3690,28 @@ void btbh_cel_light(
     [branch]
     if ((flags & btbh_cel_specular) != 0u)
     {
-        // The GGX distribution over its peak: (a^2 / ((N.H)^2 (a^2 - 1) + 1))^2, 1 at the centre.
+        // The GGX distribution over its peak: (a^2 / ((N.H)^2 (a^2 - 1) + 1))^2, 1 at the centre; its peak, 1 / a^2
+        // (over pi), over the knee's.
         const float alpha_squared = alpha * alpha;
         const float lobe = alpha_squared / (normal_dot_half * normal_dot_half * (alpha_squared - 1.0f) + 1.0f);
-        specular = f0 * (cel_tint.w * btbh_cel_edge(cel_shades.w, cel_bands.z, lobe * lobe) * position) * radiance;
+        const float peak = min(cel_options.x / alpha_squared, 1.0f);
+        specular = f0 * (cel_tint.w * peak * btbh_cel_edge(cel_shades.w, cel_bands.z, lobe * lobe) * position) *
+            radiance;
+        [branch]
+        if (btbh_cel_wet > 0.0f && normal_dot_light > 0.0f)
+        {
+            specular = lerp(
+                specular,
+                btbh_cel_ggx(normal_dot_light, normal_dot_view, normal_dot_half, light_dot_half, alpha, f0,
+                    band_visibility, radiance),
+                btbh_cel_wet
+            );
+        }
     }
     else if (normal_dot_light > 0.0f)
     {
-        const float distribution = distribution_ggx(normal_dot_half, alpha);
-        const float geometry = geometry_ggx(normal_dot_light, normal_dot_view, alpha);
-        const float f90 = saturate(50.0f * f0.g);
-        const float3 fresnel = f0 + (f90 - f0) * schlick_fresnel(light_dot_half);
-        specular = normal_dot_light * distribution * fresnel * geometry * legacy_default_light_specular *
-            band_visibility * radiance;
+        specular = btbh_cel_ggx(normal_dot_light, normal_dot_view, normal_dot_half, light_dot_half, alpha, f0,
+            band_visibility, radiance);
     }
 }
 
@@ -3691,8 +3737,19 @@ FragmentOutput btbh_cel_shade(
 {
     const uint flags = cel_flags.x;
     // The band's normal: the interpolated one (normal_detail 0) to the shading one (1), so a normal map's detail
-    // doesn't fray a band's edge.
-    const float3 band_normal = stable_normalize(lerp(shadow_normal, normal, cel_bands.w), normal);
+    // doesn't fray a band's edge; with BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL (decision 25) the face's own, from
+    // the position's derivatives taken at the top of shade_fragment, on the interpolated normal's side.
+    float3 band_normal;
+    [branch]
+    if ((unlit_enabled & btbh_cel_face_normal_bit) != 0u)
+    {
+        const float3 face = stable_normalize(cross(btbh_position_dx, btbh_position_dy), shadow_normal);
+        band_normal = dot(face, shadow_normal) < 0.0f ? -face : face;
+    }
+    else
+    {
+        band_normal = stable_normalize(lerp(shadow_normal, normal, cel_bands.w), normal);
+    }
     const float material_occlusion = btbh_cel_steps(occlusion);
     const float normal_dot_view = max(dot(normal, view), 0.0001f);
     float3 irradiance;

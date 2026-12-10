@@ -10,6 +10,7 @@
 #include "btbh_gpu/btbh_gpu.h"
 #include "btbh_gpu_cover.h"
 
+#include <float.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -29,6 +30,8 @@
 #define BTBH_CEL_DEFAULT_BAND_SOFTNESS (1.0f / 32.0f)
 #define BTBH_CEL_DEFAULT_RIM_WIDTH 0.6f
 #define BTBH_CEL_DEFAULT_RIM_SOFTNESS 0.05f
+/* specular_roughness 0's meaning (0.45.0, decision 24): the hard highlight full up to roughness 0.5. */
+#define BTBH_CEL_DEFAULT_SPECULAR_ROUGHNESS 0.5f
 /* PBR Neutral's own compression start and desaturation (production_tonemap.hlsli). */
 #define BTBH_CEL_PBR_NEUTRAL_START (0.8f - 0.04f)
 #define BTBH_CEL_PBR_NEUTRAL_DESATURATION 0.15f
@@ -42,12 +45,15 @@
 #define BTBH_CEL_POSTERIZE_MAX 32u
 /* MaterialPBR.unlit_enabled bit 11: the draw takes the look (production_model.frag.hlsl's btbh_cel_draw). */
 #define BTBH_CEL_DRAW_BIT 2048u
+/* MaterialPBR.unlit_enabled bit 12, with bit 11 only (0.45.0, decision 25): the batch's band normal is its face's
+   (BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL; production_model.frag.hlsl's btbh_cel_face_normal_bit). */
+#define BTBH_CEL_FACE_NORMAL_BIT 4096u
 /* BTBHGPUSceneGeometryBatch.detail_parameters[3]'s glass and lamp lens, which keep today's look. */
 #define BTBH_CEL_DETAIL_GLASS 5u
 #define BTBH_CEL_DETAIL_LAMP_LENS 6u
 
 /* The look's words in the _cel twins' fragment slot 3, after the cover's 128 bytes (production_model.frag.hlsl's
-   SurfaceCover, cel_*). 96 bytes. All zero with no shading bit. */
+   SurfaceCover, cel_*). 112 bytes (96 in 0.44.0). All zero with no shading bit. */
 typedef struct BTBHGPUCelUniforms {
     uint32_t flags[4];      /* x the look's shading bits; yzw 0 */
     float bands[4];         /* x, y the thresholds (y = x with two bands), z the edges' half-width, w normal detail */
@@ -55,11 +61,14 @@ typedef struct BTBHGPUCelUniforms {
     float tint[4];          /* xyz the shadow tint, w the specular strength */
     /* x the gradient, y the reflection, z the AO steps (0 without AO_STEPS), w the rim's softness */
     float ambient[4];
-    float rim[4];           /* xyz the rim's colour times its strength, w its width */
+    float rim[4];           /* xyz the rim's colour times its strength (times the sun's share), w its width */
+    /* x the highlight's knee, specular_roughness^4 (decision 24: the strength times min(1, x / roughness^4)); yzw 0
+       (since 0.45.0) */
+    float options[4];
 } BTBHGPUCelUniforms;
 
-/* Fragment slot 3 of the _cel twins (decision 19): the cover's block, then the look's. 224 bytes, pushed whole once a
-   pass. */
+/* Fragment slot 3 of the _cel twins (decision 19): the cover's block, then the look's. 240 bytes (224 in 0.44.0),
+   pushed whole once a pass. */
 typedef struct BTBHGPUCoverCelUniforms {
     BTBHGPUCoverUniforms cover;
     BTBHGPUCelUniforms cel;
@@ -107,6 +116,7 @@ static inline bool btbh_cel_check(const BTBHGPUSceneCelLook *look, char *message
         {"normal_detail", look->normal_detail, 0.0f, 1.0f, bands | ambient | rim},
         {"specular_threshold", look->specular_threshold, 0.0f, 1.0f, specular},
         {"specular_strength", look->specular_strength, 0.0f, BTBH_CEL_STRENGTH_MAX, specular},
+        {"specular_roughness", look->specular_roughness, 0.0f, 1.0f, specular},
         {"shadow_tint[0]", look->shadow_tint[0], 0.0f, BTBH_CEL_TINT_MAX, tint},
         {"shadow_tint[1]", look->shadow_tint[1], 0.0f, BTBH_CEL_TINT_MAX, tint},
         {"shadow_tint[2]", look->shadow_tint[2], 0.0f, BTBH_CEL_TINT_MAX, tint},
@@ -118,6 +128,7 @@ static inline bool btbh_cel_check(const BTBHGPUSceneCelLook *look, char *message
         {"rim_strength", look->rim_strength, 0.0f, BTBH_CEL_STRENGTH_MAX, rim},
         {"rim_width", look->rim_width, 0.0f, 1.0f, rim},
         {"rim_softness", look->rim_softness, 0.0f, BTBH_CEL_SOFTNESS_MAX, rim},
+        {"rim_sun_energy", look->rim_sun_energy, 0.0f, FLT_MAX, rim},
         {"vibrance", look->vibrance, -1.0f, 1.0f, grade},
         {"tone_keep_saturation", look->tone_keep_saturation, 0.0f, 1.0f, grade},
         {"tone_shoulder_start", look->tone_shoulder_start, 0.0f, BTBH_CEL_SHOULDER_MAX, grade},
@@ -194,6 +205,7 @@ static inline void btbh_cel_defaults(BTBHGPUSceneCelLook *look) {
     look->normal_detail = 0.3f;
     look->specular_threshold = 0.5f;
     look->specular_strength = 0.6f;
+    look->specular_roughness = BTBH_CEL_DEFAULT_SPECULAR_ROUGHNESS;
     look->shadow_tint[0] = 1.0f;
     look->shadow_tint[1] = 1.0f;
     look->shadow_tint[2] = 1.0f;
@@ -228,8 +240,18 @@ static inline uint32_t btbh_cel_shading(const BTBHGPUSceneCelLook *look) {
     return look != NULL ? look->flags & BTBH_CEL_SHADING_BITS : 0u;
 }
 
-/* The words of fragment slot 3's cel part, all zero with no shading bit. */
-static inline void btbh_cel_pack(const BTBHGPUSceneCelLook *look, BTBHGPUCelUniforms *uniforms) {
+/* RIM's share at a sun of `sun_energy` (BTBHGPUSceneLighting.directional_energy): 1 with rim_sun_energy 0, else
+   min(1, sun_energy / rim_sun_energy) (decision 26), 0 for a sun of 0 or less. */
+static inline float btbh_cel_rim_sun(const BTBHGPUSceneCelLook *look, float sun_energy) {
+    if (look == NULL || !(look->rim_sun_energy > 0.0f)) {
+        return 1.0f;
+    }
+    return sun_energy >= look->rim_sun_energy ? 1.0f : fmaxf(sun_energy / look->rim_sun_energy, 0.0f);
+}
+
+/* The words of fragment slot 3's cel part for a frame whose sun's energy is `sun_energy`, all zero with no shading
+   bit. */
+static inline void btbh_cel_pack(const BTBHGPUSceneCelLook *look, float sun_energy, BTBHGPUCelUniforms *uniforms) {
     memset(uniforms, 0, sizeof(*uniforms));
     const uint32_t shading = btbh_cel_shading(look);
     if (shading == 0u) {
@@ -253,10 +275,14 @@ static inline void btbh_cel_pack(const BTBHGPUSceneCelLook *look, BTBHGPUCelUnif
     uniforms->ambient[1] = look->ambient_reflection;
     uniforms->ambient[2] = (shading & (uint32_t)BTBH_GPU_SCENE_CEL_AO_STEPS) != 0u ? (float)look->ao_steps : 0.0f;
     uniforms->ambient[3] = look->rim_softness > 0.0f ? look->rim_softness : BTBH_CEL_DEFAULT_RIM_SOFTNESS;
-    uniforms->rim[0] = look->rim_color[0] * look->rim_strength;
-    uniforms->rim[1] = look->rim_color[1] * look->rim_strength;
-    uniforms->rim[2] = look->rim_color[2] * look->rim_strength;
+    /* (Decision 26: the strength times the sun's share, exactly 1 without rim_sun_energy or at its sun and up.) */
+    const float rim_strength = look->rim_strength * btbh_cel_rim_sun(look, sun_energy);
+    uniforms->rim[0] = look->rim_color[0] * rim_strength;
+    uniforms->rim[1] = look->rim_color[1] * rim_strength;
+    uniforms->rim[2] = look->rim_color[2] * rim_strength;
     uniforms->rim[3] = look->rim_width > 0.0f ? look->rim_width : BTBH_CEL_DEFAULT_RIM_WIDTH;
+    const float knee = look->specular_roughness > 0.0f ? look->specular_roughness : BTBH_CEL_DEFAULT_SPECULAR_ROUGHNESS;
+    uniforms->options[0] = knee * knee * knee * knee;
 }
 
 /* The post tail's grading float4 for a frame tone-mapped with `tonemap_mode` (after hdr_misc, byte 304 of the post
@@ -316,6 +342,15 @@ static inline float btbh_cel_smoothstep(float low, float high, float x) {
    wholly above) instead of at its middle. */
 static inline float btbh_cel_edge(float t, float w, float x) {
     return btbh_cel_smoothstep(fmaxf(t - w, 0.0f), fminf(t + w, 1.0f), x);
+}
+
+/* SPECULAR's strength scale at `roughness` (production_model.frag.hlsl's btbh_cel_light, decision 24): the GGX lobe's
+   peak over the knee's, min(1, options[0] / alpha^2), alpha the roughness clamped to 0.02 and squared; so
+   min(1, (knee / roughness)^4). */
+static inline float btbh_cel_specular_scale(const BTBHGPUCelUniforms *uniforms, float roughness) {
+    const float clamped = fmaxf(roughness, 0.02f);
+    const float alpha = clamped * clamped;
+    return fminf(uniforms->options[0] / (alpha * alpha), 1.0f);
 }
 
 /* The band at x (N.L times the visibility): the light kept, and its position (0 in the darkest band, 1 in the lit one)

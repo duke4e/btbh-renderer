@@ -4,7 +4,9 @@
   `_cel` twins rather than uniform branches (decision 19, measured: it supersedes decision 14 and the grading's and AO
   steps' branches), with the build's notes and costs in decision 20. v2 answered its twelve questions, and its
   coordinator decided the owner's five for the owner, who leaves technical calls to it ("Decisions"). The ink is planned
-  for 0.45.0; its costs here are estimates (see "Cost"). Decision 23 (0.45.0) cuts the twins' cold prewarm.
+  for 0.45.0; its costs here are estimates (see "Cost"). Decision 23 (0.45.0) cuts the twins' cold prewarm; decisions
+  24 to 27 (0.45.0) take v2's three notes on the look (the highlight's roughness and the wet sheen, a face band normal
+  per batch, the rim with the sun).
 - **Requested by:** Be The Bullet Hell v2 (its coordinator, 2026-12-09), for a cel-shaded look the game can switch on
   per frame
 - **Affects:**
@@ -127,7 +129,8 @@ untouched, as planned.
   `[1]` between, `[2]` above `[1]`, each step a smoothstep of half-width `band_softness`; two bands use shades 0 and 2
   at threshold 0. Shades of 1 keep today's normalisation, so a fully lit face matches today's brightness.
 - **The normal:** `Nb` blends the interpolated vertex normal (`normal_detail` 0) to the shading normal (1), so a normal
-  map's brick doesn't fray the band edge. The rim (item 6) uses it too.
+  map's brick doesn't fray the band edge. The rim (item 6) uses it too. Since 0.45.0 a batch can take its face's normal
+  instead (decision 25).
 - **Other lights:** the fill bands the same way (its own N·L, no shadow). The spot and the lamps band their N·L with
   the same thresholds and keep their smooth distance falloff (question 1). Point lights stay as they are.
 - **No derivatives:** a band edge can't be widened by `fwidth`. The scene shader takes its derivatives at the top, in
@@ -144,7 +147,9 @@ untouched, as planned.
   over its peak, `a^4 / ((N·H)^2 (a^2 - 1) + 1)^2` (1 at the centre; the material's roughness still sizes the spot),
   the highlight is `specular_strength * smoothstep(t - w, t + w, h) * F0 * lit * light`, with `t` the
   `specular_threshold`, `w` the band softness and `lit` the sun's band position (no highlight in shadow).
-  **`specular_strength` 0 is "off"**, the other choice v2 asked for. Without the bit the lobe is today's.
+  **`specular_strength` 0 is "off"**, the other choice v2 asked for. Without the bit the lobe is today's. Since 0.45.0
+  the highlight fades with the roughness above `specular_roughness`, and a wet surface keeps the lobe's sheen
+  (decision 24).
 - The sky's reflection is the ambient's (item 5). The lamps' specular follows the bit (question 1).
 - **Branch; nothing new. Cost:** cheaper than the GGX lobe it replaces (no visibility term, no Fresnel power).
 
@@ -191,7 +196,8 @@ See "The ink pass" below: one new file, its own pass.
   `rim_color * rim_strength * smoothstep(rim_width - s, rim_width + s, 1 - |Nb·V|) * diffuse_color` to `lighting`: a
   light on the albedo, so it tonemaps, fogs and blooms as light does and the cascades' material files count it as
   direct light (question 11 offers self-lit instead). Batches drawn with SURFACE_RIM skip it and keep their own (v2's
-  enemy ranks). It is scene-wide and needs no batch field, so it is not SURFACE_RIM.
+  enemy ranks). It is scene-wide and needs no batch field, so it is not SURFACE_RIM. Since 0.45.0 `rim_sun_energy` can
+  tie its strength to the sun's (decision 26).
 - **Branch; nothing new. Cost:** about ten ALU.
 
 ### 7. Grading
@@ -231,7 +237,7 @@ conflict (see "Interactions").
 
 | Words | Where | Pushed |
 | --- | --- | --- |
-| The shading items (23 words, padded to 96 bytes) | slot 3, after the cover's 128 bytes (224 in all) | once a pass |
+| The shading items (24 words, padded to 112 bytes) | slot 3, after the cover's 128 bytes (240 in all) | once a pass |
 | Which draws take the look | bit 11 of `unlit_enabled` in `MaterialPBR` | per batch already |
 | AO steps in the resolves | `hbao_options.z` (free) and the SSAO resolve's block | once a pass |
 | The grading (4 words, 16 bytes) | a float4 at byte 304 of the post block | once a pass |
@@ -239,7 +245,8 @@ conflict (see "Interactions").
 
 - **The shading words:** flags, band count, two thresholds, three shades, softness, normal detail; specular threshold
   and strength; the tint's three; ambient gradient and reflection; AO steps; the rim's colour, strength, width and
-  softness. Pushed where the cover's block is today (`cover_pushed`, `scene.c` 22849-22861).
+  softness; since 0.45.0 the highlight's knee (decision 24, a float4 of its own). Pushed where the cover's block is
+  today (`cover_pushed`, `scene.c` 22849-22861).
 - **The grading's float4:** vibrance, keep saturation, shoulder, posterize, after `hdr_misc` (the HDR block is 304
   bytes, `hdr_tone` at 272, `scene.c` 243-297). The SDR files declare the HDR tail as unused, as the LUT file does for
   its SDR build, so both classes push the same 320 bytes.
@@ -295,7 +302,9 @@ typedef struct BTBHGPUSceneCelLook {
     float ink_group_color[3];
     float ink_group_opacity;        /* 0: the group draws no ink */
     float ink_group_thickness;      /* output pixels; 0 means ink_thickness */
-    uint32_t reserved[6];           /* 0 */
+    float specular_roughness;       /* since 0.45.0 (decision 24): 0 means 0.5; 1 every roughness at full */
+    float rim_sun_energy;           /* since 0.45.0 (decision 26): 0 the rim whatever the sun */
+    uint32_t reserved[4];           /* 0 */
 } BTBHGPUSceneCelLook;
 
 enum {
@@ -320,9 +329,11 @@ BTBHGPUResult btbh_gpu_window_scene_set_cel_look(
 
 #define BTBH_GPU_SCENE_HAS_CEL_LOOK 1   /* phase 1 */
 #define BTBH_GPU_SCENE_HAS_CEL_INK 1    /* phase 2 */
+#define BTBH_GPU_SCENE_HAS_CEL_SHADING_OPTIONS 1    /* 0.45.0: decisions 24 to 26 */
 
 /* In the existing enums: */
 BTBH_GPU_SCENE_BATCH_NO_CEL = 1u << 7,         /* BTBHGPUSceneGeometryBatch.flags: keeps today's shading */
+BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL = 1u << 0,  /* .flags3 (0.45.0, decision 25): the face's band normal */
 BTBH_GPU_SCENE_PREWARM_CEL_INK = 1u << 4       /* BTBHGPUScenePost.prewarm_flags: makes the ink's pipelines */
 /* As built in phase 1 (decision 19): BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS = 1u << 3, both sets of
    pipelines (the plain files' and the _cel twins'). */
@@ -836,3 +847,88 @@ are the owner's questions, decided by v2's coordinator for the owner, who leaves
       `BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS` for loads with the look on (turning it off then makes nothing); with
       the look off, prewarm without it (as v2 does) and make the twins when the player turns the look on (a prewarm
       then, or that first frame).
+24. **The highlight's roughness and the wet sheen (0.45.0, 2026-12-10; amends item 2).** v2's first note on the look:
+    SPECULAR's hard highlight let the material's roughness size its disc but not its light, so rough paving under a
+    low sun lit up in slabs at full strength; and with SPECULAR at strength 0 (no highlight) the wet night lost its
+    streets' sheen, which the GGX lobe drew at the wet roughness. v2 kept SPECULAR off for both and said yes to both
+    fixes.
+    - **The roughness scale:** every light's highlight (the sun's, the fill's, the spot's and the lamps') is multiplied
+      by `min(1, (specular_roughness / roughness)^4)`, the GGX lobe's peak (`1 / a^2`, `a = roughness^2`) over the
+      knee's. Up to `specular_roughness` the highlight is 0.44.0's; above it, it fades as the lobe's peak does: at 0.8
+      to 0.15 of it, the snow cover's 0.85 to 0.12, 1 to 0.06. `specular_roughness` is a new field of the look, 0..1;
+      0 means 0.5, and 1 gives 0.44.0's highlight at every roughness (the scale is then 1 everywhere).
+    - **A default, not a 0-means-off option:** the knee is on at 0.5 with the field at 0, and the starting set
+      (`btbh_gpu_scene_cel_look_defaults`) writes 0.5. v2 agreed to the change, leaves SPECULAR off in its looks
+      today (so none of its frames moves), and the unscaled highlight was the defect, not a style; a host that wants
+      0.44.0's sets 1. Up to roughness 0.5 the pixels are 0.44.0's exactly (the scale is 1; 0.5^4 is exact): 26 of the
+      cel smoke's 27 pictures are 0.44.0's to the byte, and the 27th, the cover file's street, is darker only where
+      its snow (roughness 0.85) shows the highlight (13,456 of 25,600 pixels, by up to 26 levels).
+    - **The wet sheen:** where the surface detail wets a surface (GROUND's and PAVING's level faces and puddles,
+      FACADE's and FACADE_WEATHER's walls, with `BTBHGPUSceneLighting.surface_wetness`), the highlight moves toward
+      the GGX lobe at the wet roughness, 0.44.0's own, by the wet share (the weight the wetness gives its roughness:
+      `lerp(hard, ggx, wet)`). A wet street keeps its sheen at any `specular_strength`, 0 included, and a wet pixel at
+      strength 4 shows the hard disc inside the sheen (the cel smoke's sheen pictures). A dry pixel's share is 0 and
+      its highlight unchanged; a frame without wetness skips the branch.
+    - **Cost** (the cel smoke's bench, `BTBH_SMOKE_BENCH=cel` with `BTBH_CEL_BASELINE_SHADER_DIR` at `4b235fc3c`'s
+      shaders: eight screen-filling lit layers at 1920 x 1080 with the sun's soft shadow, the look drawn by this build's
+      twins and by `4b235fc3c`'s in one process; 12 interleaved runs of each case under the machine's perf lock, no
+      `v2-game.exe` before or after, the RTX 3070 Ti; medians per 1080p screen of lit surface, beside a control of this
+      build's twins in both windows at -0.0016, -0.0040 to +0.0016). The starting set, dry, +0.0047 ms (+0.0022 to
+      +0.0083; the look itself costs +0.051): about +0.006 over the control, the knee (a divide and a min a light) and
+      the larger SPECULAR branch; the wet branch itself is free where nothing is wet (against the same twins without it
+      the dry frames read within the control's noise). Wet (`surface_wetness` 1 on GROUND, every pixel), +0.0129
+      (+0.0077 to +0.0179): about +0.014, the GGX lobe drawn beside the hard highlight. Without SPECULAR (v2's looks),
+      +0.0003 (-0.0013 to +0.0063): nothing to measure. At 960 x 600: +0.0019, +0.0040 and +0.0018 (the control
+      -0.0003).
+25. **A face band normal per batch (0.45.0, 2026-12-10; amends item 1's normal).** v2's second note: on its ground,
+    road tiles and terrain the band edge frays where N·L sits near a threshold, because their normals wander: a normal
+    map's at `normal_detail` 1, and at 0 the kit tiles' and the terrain's vertex normals, which lean to hide the tiles'
+    seams and round the hills. Buildings and bodies want the shading normal, and no global band offset is needed. v2
+    asked for a per-batch choice.
+    - **The bit:** `BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL`, bit 0 of the batch's new `flags3` (byte 255,
+      0.44.0's `ssao_reserved[0]`, the batch's last spare byte; it keeps its 296 bytes). With it the band normal is
+      the face's: the cross product of the position's derivatives, which the shader takes at its top in uniform
+      control flow already (the surface detail's wetness reads the same face), turned to the interpolated normal's
+      side. It replaces the `normal_detail` blend wherever the band normal is read: every light's band, SHADOW_TINT's
+      band position, AMBIENT's gradient and RIM. The highlight keeps the shading normal, as does everything outside
+      the look.
+    - **Where it applies:** where the look's shading does. Without a look, with NO_CEL, in a lean frame and on the
+      batches the look leaves alone (decision 23) the bit changes nothing. It rides bit 12 of `unlit_enabled` beside
+      bit 11 (decision 19), so it needs no file, twin or pipeline, and the prewarm's counts don't move. Other `flags3`
+      bits are refused (INVALID_ARGUMENT), as in the other flag bytes.
+    - **The effect:** a flat face takes one band whatever its normals. On the cel smoke's ground lit at the bands'
+      threshold the green spreads over 65 levels with the blend (a normal-mapped plane at `normal_detail` 1, and
+      tiles whose vertex normals lean about 11 degrees at 0) and over 1 with the face's, at either `normal_detail`.
+      On curved terrain the bands follow the triangles: each face takes one band, so a band edge steps along the
+      triangles' edges (the flat toon ground v2 asked for; `band_softness` doesn't soften a step between two faces).
+    - **Not taken: a wider soft edge at grazing light.** It isn't free: the width can't come from `fwidth` (no
+      derivatives after the discard, item 1), and a width from the light's angle costs a few instructions a light on
+      every cel pixel and widens every surface's edges, the buildings' and bodies' too, not only the band edge on the
+      ground. The face normal removes the fraying it would have hidden, so nothing needs it; `band_softness` stays
+      the one width.
+    - **Cost** (the same bench, the bit on every layer): +0.0013 ms per 1080p screen (-0.0031 to +0.0056) with the
+      starting set, against +0.0047 without the bit; without SPECULAR -0.0008 (-0.0101 to +0.0027) against +0.0003. The
+      face normal costs nothing beyond the blend. A first form took the face from the sun's shadow's receiver plane
+      (`shadow_face_normal`, which the shadowed files compute anyway) instead of the derivatives; it was about 0.002 ms
+      per screen slower in every case (twelve interleaved runs of the two forms), so the face comes from the derivatives
+      in every file.
+26. **The rim with the sun (0.45.0, 2026-12-10; amends item 6).** v2's third note: the rim is a light of its own on the
+    albedo, so under the night's moon it lit every roof and wall seen edge-on in a warm glow the sky doesn't have. v2
+    scaled `rim_strength` by its mood's sun energy (`Cel::at_sun`, full from 20) and asked for it in the renderer, as
+    an option. `rim_sun_energy`, a new field: 0 keeps the rim whatever the sun (0.44.0's); above 0 the rim's strength
+    is multiplied by `min(sun / rim_sun_energy, 1)`, `sun` the frame's `BTBHGPUSceneLighting.directional_energy` as the
+    frame draws it (after the host's own scaling). It is computed on the CPU into the rim's colour words, so the
+    shaders don't change for it and it costs nothing on the GPU. At a sun of 0 the frame is the one without RIM (the
+    cel smoke). v2 drops `Cel::at_sun` and sets `rim_sun_energy` to its `RIM_FULL_SUN`.
+27. **The API, and 0.44.0 (0.45.0, 2026-12-10).** The look's two fields take its reserved words at 168 and 172
+    (`reserved[6]` becomes `[4]`; the struct keeps 192 bytes, and 0 in both means 0.45.0's defaults: the knee at 0.5,
+    the rim untied). Slot 3's cel block grows by a float4 in the twins only (`cel_options`, x the knee's
+    `specular_roughness^4`: 24 words, 112 bytes, 240 with the cover's), so every other compiled output is 4b235fc3c's
+    to the byte: 579 of the 627, and the 48 that differ are the 24 scene twins' SPIR-V and MSL (the post tail's and the
+    resolves' twins don't change). `BTBH_GPU_SCENE_HAS_CEL_SHADING_OPTIONS` says a header has the three. A 0.44.0
+    renderer:
+    - **refuses** a look with `specular_roughness` or `rim_sun_energy` set: its setter refuses `reserved` not 0,
+      naming it. That is wanted: drawing such a look without them would draw a look the host didn't ask for (the full
+      rim at night), and the setter's error is loud and comes before any frame. A look with both at 0 draws on either.
+    - **ignores** `flags3`: it never validated or read `ssao_reserved` (only the run key compared it), so it can't
+      refuse the bit; it draws the batch with the blend, 0.44.0's look, which is safe.

@@ -622,6 +622,25 @@ driver keeps the pipelines in its own disk cache. A prewarm with the look on and
 cold than with 0.44.0 (the batches the look leaves alone now need their own files' pipelines). CHIMERA, Tyrian3D and v1
 change nothing.
 
+Also in 0.45.0 (RFC 0036's decisions 24 to 27; no new shader, the 24 scene twins rebuilt): v2's three notes on the cel
+look; `BTBH_GPU_SCENE_HAS_CEL_SHADING_OPTIONS` says the renderer has them. SPECULAR's highlight now fades above
+`BTBHGPUSceneCelLook.specular_roughness` (0 means 0.5; 1 is 0.44.0's) and keeps the GGX sheen on wet surfaces at any
+`specular_strength`, so SPECULAR is usable on the wet night; that is the default, and v2's looks, which leave SPECULAR
+off, don't change. `BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL` (bit 0 of the batch's new `flags3`, byte 255, which was
+`ssao_reserved[0]`) bands a batch by its face's normal instead of `normal_detail`'s blend. `rim_sun_energy` scales the
+rim by the frame's sun (`min(directional_energy / rim_sun_energy, 1)`; 0 the rim whatever the sun). v2: (1) bindgen
+picks up `flags3` and the look's `specular_roughness` and `rim_sun_energy` (bytes 168 and 172; `reserved` is 4 words at
+176): `TOON_DESKTOP` gains the two fields and `reserved: [0; 4]`, and `btbh-gpu-sys`'s layout assert moves `reserved` to
+176 (add 168 and 172). (2) Set `flags3 = BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL` on the ground, road-tile and
+terrain batches (no new pipeline: the prewarm stays as it is); buildings and bodies keep 0. (3) Drop `Cel::at_sun` (and
+its call in `game/scene.rs`) and set `rim_sun_energy: RIM_FULL_SUN` (20) in `TOON_DESKTOP`: the renderer reads the
+frame's `directional_energy` after `cel::lighting` scales it by the preset's `sun` (1.0 in `DESKTOP`), so the rim is as
+before (0.35 of it at night's 7); a tuned `sun` moves where it is full. A 0.44.0 renderer refuses a look with either
+field set and ignores `flags3` (the blend). Measured on this desktop's RTX 3070 Ti against 0.44.0's look: with SPECULAR
+about +0.006 ms per 1080p screen of lit surface dry and +0.014 fully wet; without SPECULAR, as v2 draws, and for the
+face bit, nothing to measure; the cold prewarm makes the same pipelines. CHIMERA, Tyrian3D and v1 need only a rebuild
+and draw 0.44.0's frames pixel for pixel.
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025 phase 2, draft),

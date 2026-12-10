@@ -1,7 +1,8 @@
 /* The cel look on the CPU (RFC 0036 phase 1, since 0.44.0): src/gpu/btbh_gpu_cel.h, the reference the shaders follow,
  * and the public struct's layout. No GPU.
- * - BTBHGPUSceneCelLook: 192 bytes with the documented offsets; the BTBH_GPU_SCENE_CEL_* bits;
- *   BTBH_GPU_SCENE_BATCH_NO_CEL flags bit 7, its own; slot 3's block (the cover's 128 bytes, then the look's 96).
+ * - BTBHGPUSceneCelLook: 192 bytes with the documented offsets (0.45.0's two fields in what was reserved[0] and [1]);
+ *   the BTBH_GPU_SCENE_CEL_* bits; BTBH_GPU_SCENE_BATCH_NO_CEL flags bit 7, its own, and FLAGS3_CEL_FACE_NORMAL flags3
+ *   bit 0 (unlit_enabled bit 12); slot 3's block (the cover's 128 bytes, then the look's 112).
  * - The setter's checks (btbh_cel_check), each with its message naming the field: phase 2's bits and unknown ones, a
  *   float that isn't finite (any item), a field outside its range only while its item's bit is set, band_count, the
  *   thresholds' order (three bands only), ao_steps, posterize_levels, reserved; NULL and a zeroed look taken. The
@@ -9,13 +10,15 @@
  * - The starting set (btbh_gpu_scene_cel_look_defaults, RFC 0036's decision 8): its values, taken by the checks.
  * - What a frame takes: no shading bit packs zero words (the files then draw as with the look off); the band words
  *   (two bands repeat the threshold and the last shade), the zero values' meanings, the rim's colour times its
- *   strength; the grading float4 (zero without GRADE); PBR Neutral's start and the AO steps only with their bits; the
- *   tone fields packed as 0 off PBR Neutral (decision 21: ignored, not refused), so they alone don't take the twins.
+ *   strength and (decision 26) the sun's share, the highlight's knee (decision 24); the grading float4 (zero without
+ *   GRADE); PBR Neutral's start and the AO steps only with their bits; the tone fields packed as 0 off PBR Neutral
+ *   (decision 21: ignored, not refused), so they alone don't take the twins.
 * - The arithmetic: a band's shades and positions, two bands; thresholds at 0 and 1 (an edge kept inside 0..1: x = 0 *
  *   wholly in the darkest band, x = 1 in the lit one, the highlight's and the rim's edges too); the AO steps (1 none, *
  *   the nearest of n levels 1/n .. 1, the darkest floored at 1/n, only 0 black); the posterize (n values 1/n .. 1, *
  *   black only for black, the *   hue kept, levels 0 and a value from 1 up untouched); the vibrance (grey stays grey, a
- *   saturated colour stays, a *   dull one moves away from its luma).
+ *   saturated colour stays, a *   dull one moves away from its luma); the highlight's roughness scale (decision 24:
+ *   full up to the knee, then the GGX peak's fall, (knee / roughness)^4; knee 1 every roughness at full).
  * - The HDR knee follows the shoulder: btbh_hdr_resolve_tone_start with PBR Neutral's start moved, 0 as before. */
 #undef NDEBUG
 
@@ -61,7 +64,11 @@ _Static_assert(offsetof(BTBHGPUSceneCelLook, ink_group_stencil) == 144u, "ink_gr
 _Static_assert(offsetof(BTBHGPUSceneCelLook, ink_group_color) == 148u, "ink_group_color");
 _Static_assert(offsetof(BTBHGPUSceneCelLook, ink_group_opacity) == 160u, "ink_group_opacity");
 _Static_assert(offsetof(BTBHGPUSceneCelLook, ink_group_thickness) == 164u, "ink_group_thickness");
-_Static_assert(offsetof(BTBHGPUSceneCelLook, reserved) == 168u, "reserved");
+/* 0.45.0 (decisions 24 and 26): two fields in what was reserved[0] and [1]; the look keeps its 192 bytes. */
+_Static_assert(offsetof(BTBHGPUSceneCelLook, specular_roughness) == 168u, "specular_roughness");
+_Static_assert(offsetof(BTBHGPUSceneCelLook, rim_sun_energy) == 172u, "rim_sun_energy");
+_Static_assert(offsetof(BTBHGPUSceneCelLook, reserved) == 176u, "reserved");
+_Static_assert(sizeof(((BTBHGPUSceneCelLook *)0)->reserved) == 16u, "four reserved words left");
 _Static_assert(BTBH_GPU_SCENE_CEL_BANDS == 1u && BTBH_GPU_SCENE_CEL_HARD_SHADOWS == 2u &&
     BTBH_GPU_SCENE_CEL_SHADOW_TINT == 4u && BTBH_GPU_SCENE_CEL_SPECULAR == 8u && BTBH_GPU_SCENE_CEL_AMBIENT == 16u &&
     BTBH_GPU_SCENE_CEL_AO_STEPS == 32u && BTBH_GPU_SCENE_CEL_RIM == 64u && BTBH_GPU_SCENE_CEL_GRADE == 128u &&
@@ -74,13 +81,20 @@ _Static_assert(BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR == 64u, "bit 6 below i
 #if !defined(BTBH_GPU_SCENE_HAS_CEL_LOOK)
 #error "BTBH_GPU_SCENE_HAS_CEL_LOOK is defined with the look"
 #endif
+#if !defined(BTBH_GPU_SCENE_HAS_CEL_SHADING_OPTIONS)
+#error "BTBH_GPU_SCENE_HAS_CEL_SHADING_OPTIONS is defined with 0.45.0's options"
+#endif
+/* Decision 25: the face normal is flags3 bit 0, the third flags byte's first, sent as unlit_enabled bit 12. */
+_Static_assert(BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL == 1u, "FACE_NORMAL is flags3 bit 0");
+_Static_assert(BTBH_CEL_FACE_NORMAL_BIT == 4096u && (BTBH_CEL_FACE_NORMAL_BIT & BTBH_CEL_DRAW_BIT) == 0u,
+    "unlit_enabled bit 12");
 /* Slot 3: the cover's block, then the look's words (production_model.frag.hlsl's SurfaceCover). */
-_Static_assert(sizeof(BTBHGPUCelUniforms) == 96u, "the look's words are 96 bytes");
-_Static_assert(sizeof(BTBHGPUCoverCelUniforms) == 224u, "slot 3 is 224 bytes");
+_Static_assert(sizeof(BTBHGPUCelUniforms) == 112u, "the look's words are 112 bytes (0.44.0: 96)");
+_Static_assert(sizeof(BTBHGPUCoverCelUniforms) == 240u, "slot 3 is 240 bytes (0.44.0: 224)");
 _Static_assert(offsetof(BTBHGPUCoverCelUniforms, cel) == 128u, "the look's words after the cover's 128 bytes");
 _Static_assert(offsetof(BTBHGPUCelUniforms, bands) == 16u && offsetof(BTBHGPUCelUniforms, shades) == 32u &&
     offsetof(BTBHGPUCelUniforms, tint) == 48u && offsetof(BTBHGPUCelUniforms, ambient) == 64u &&
-    offsetof(BTBHGPUCelUniforms, rim) == 80u, "the words' order");
+    offsetof(BTBHGPUCelUniforms, rim) == 80u && offsetof(BTBHGPUCelUniforms, options) == 96u, "the words' order");
 _Static_assert(BTBH_CEL_DRAW_BIT == 2048u, "unlit_enabled bit 11");
 
 static void expect_refused(const BTBHGPUSceneCelLook *look, const char *needle) {
@@ -139,6 +153,7 @@ static void check_refusals(void) {
         {offsetof(BTBHGPUSceneCelLook, normal_detail), "normal_detail", 1.5f, BTBH_GPU_SCENE_CEL_RIM},
         {offsetof(BTBHGPUSceneCelLook, specular_threshold), "specular_threshold", 1.1f, BTBH_GPU_SCENE_CEL_SPECULAR},
         {offsetof(BTBHGPUSceneCelLook, specular_strength), "specular_strength", 17.0f, BTBH_GPU_SCENE_CEL_SPECULAR},
+        {offsetof(BTBHGPUSceneCelLook, specular_roughness), "specular_roughness", 1.5f, BTBH_GPU_SCENE_CEL_SPECULAR},
         {offsetof(BTBHGPUSceneCelLook, shadow_tint[0]), "shadow_tint[0]", 2.5f, BTBH_GPU_SCENE_CEL_SHADOW_TINT},
         {offsetof(BTBHGPUSceneCelLook, shadow_tint[1]), "shadow_tint[1]", -0.1f, BTBH_GPU_SCENE_CEL_SHADOW_TINT},
         {offsetof(BTBHGPUSceneCelLook, shadow_tint[2]), "shadow_tint[2]", 3.0f, BTBH_GPU_SCENE_CEL_SHADOW_TINT},
@@ -150,6 +165,7 @@ static void check_refusals(void) {
         {offsetof(BTBHGPUSceneCelLook, rim_strength), "rim_strength", 20.0f, BTBH_GPU_SCENE_CEL_RIM},
         {offsetof(BTBHGPUSceneCelLook, rim_width), "rim_width", 1.5f, BTBH_GPU_SCENE_CEL_RIM},
         {offsetof(BTBHGPUSceneCelLook, rim_softness), "rim_softness", 0.75f, BTBH_GPU_SCENE_CEL_RIM},
+        {offsetof(BTBHGPUSceneCelLook, rim_sun_energy), "rim_sun_energy", -1.0f, BTBH_GPU_SCENE_CEL_RIM},
         {offsetof(BTBHGPUSceneCelLook, vibrance), "vibrance", -1.5f, BTBH_GPU_SCENE_CEL_GRADE},
         {offsetof(BTBHGPUSceneCelLook, tone_keep_saturation), "tone_keep_saturation", 1.5f, BTBH_GPU_SCENE_CEL_GRADE},
         {offsetof(BTBHGPUSceneCelLook, tone_shoulder_start), "tone_shoulder_start", 0.96f, BTBH_GPU_SCENE_CEL_GRADE},
@@ -236,8 +252,8 @@ static void check_refusals(void) {
     look.flags &= ~(uint32_t)BTBH_GPU_SCENE_CEL_GRADE;
     expect_taken(&look);
 
-    /* reserved 0, whatever the bits. */
-    for (int index = 0; index < 6; ++index) {
+    /* reserved 0, whatever the bits (four words since 0.45.0). */
+    for (int index = 0; index < 4; ++index) {
         look = defaults;
         look.flags = 0u;
         look.reserved[index] = 1u;
@@ -278,7 +294,9 @@ static void check_defaults(void) {
     assert(look.ink_opacity == 0.9f && look.ink_thickness == 1.5f && look.ink_depth_threshold == 0.03f);
     assert(look.ink_crease_degrees == 45.0f && look.ink_fade_start == 120.0f && look.ink_fade_end == 220.0f);
     assert(look.ink_group_stencil == 0u && look.ink_group_opacity == 0.0f && look.ink_group_thickness == 0.0f);
-    for (int index = 0; index < 6; ++index) {
+    /* 0.45.0: the highlight full up to roughness 0.5 (decision 24), the rim whatever the sun (decision 26). */
+    assert(look.specular_roughness == 0.5f && look.rim_sun_energy == 0.0f);
+    for (int index = 0; index < 4; ++index) {
         assert(look.reserved[index] == 0u);
     }
     expect_taken(&look);
@@ -300,20 +318,20 @@ static void check_frame_words(void) {
     float grade[4];
     /* No look, a zeroed one, or one without a shading bit: zero words, no draw bit (btbh_cel_shading 0). */
     memset(&words, 0xcd, sizeof(words));
-    btbh_cel_pack(NULL, &words);
+    btbh_cel_pack(NULL, 1.8f, &words);
     assert(all_zero(&words, sizeof(words)));
     BTBHGPUSceneCelLook look;
     btbh_gpu_scene_cel_look_defaults(&look);
     look.flags = BTBH_GPU_SCENE_CEL_GRADE;
     assert(btbh_cel_shading(&look) == 0u && btbh_cel_shading(NULL) == 0u);
     memset(&words, 0xcd, sizeof(words));
-    btbh_cel_pack(&look, &words);
+    btbh_cel_pack(&look, 1.8f, &words);
     assert(all_zero(&words, sizeof(words)));
     assert(btbh_cel_ao_steps(&look) == 0u);
 
     /* The starting set's words. */
     btbh_gpu_scene_cel_look_defaults(&look);
-    btbh_cel_pack(&look, &words);
+    btbh_cel_pack(&look, 1.8f, &words);
     assert(words.flags[0] == (look.flags & ~(uint32_t)BTBH_GPU_SCENE_CEL_GRADE));
     assert(words.flags[1] == 0u && words.flags[2] == 0u && words.flags[3] == 0u);
     assert(words.bands[0] == 0.2f && words.bands[1] == 0.55f && words.bands[2] == 1.0f / 32.0f &&
@@ -323,7 +341,40 @@ static void check_frame_words(void) {
     assert(words.ambient[0] == 0.25f && words.ambient[1] == 0.2f && words.ambient[2] == 3.0f &&
         words.ambient[3] == 0.05f);
     assert(words.rim[0] == 0.4f && words.rim[1] == 0.4f && words.rim[2] == 0.4f && words.rim[3] == 0.6f);
+    assert(words.options[0] == 0.0625f && words.options[1] == 0.0f && words.options[2] == 0.0f &&
+        words.options[3] == 0.0f);
     assert(btbh_cel_ao_steps(&look) == 3u);
+
+    /* The highlight's knee (decision 24): specular_roughness^4, 0 meaning 0.5. */
+    look.specular_roughness = 0.0f;
+    btbh_cel_pack(&look, 1.8f, &words);
+    assert(words.options[0] == 0.0625f);
+    look.specular_roughness = 1.0f;
+    btbh_cel_pack(&look, 1.8f, &words);
+    assert(words.options[0] == 1.0f);
+    look.specular_roughness = 0.8f;
+    btbh_cel_pack(&look, 1.8f, &words);
+    assert(fabsf(words.options[0] - 0.4096f) < 1.0e-6f);
+
+    /* The rim with the sun (decision 26): rim_sun_energy 0 whatever the sun; else the strength times
+       min(1, sun / rim_sun_energy), exactly the same words from that sun up. */
+    btbh_gpu_scene_cel_look_defaults(&look);
+    btbh_cel_pack(&look, 0.0f, &words);
+    assert(words.rim[0] == 0.4f && words.rim[1] == 0.4f && words.rim[2] == 0.4f);
+    BTBHGPUCelUniforms unscaled;
+    look.rim_sun_energy = 0.0f;
+    btbh_cel_pack(&look, 21.0f, &unscaled);
+    look.rim_sun_energy = 20.0f;
+    btbh_cel_pack(&look, 20.0f, &words);
+    assert(memcmp(&words, &unscaled, sizeof(words)) == 0);
+    btbh_cel_pack(&look, 21.0f, &words);
+    assert(memcmp(&words, &unscaled, sizeof(words)) == 0);
+    btbh_cel_pack(&look, 7.0f, &words);
+    assert(fabsf(words.rim[0] - 0.4f * 0.35f) < 1.0e-6f && words.rim[0] == words.rim[2] && words.rim[3] == 0.6f);
+    btbh_cel_pack(&look, 0.0f, &words);
+    assert(words.rim[0] == 0.0f && words.rim[1] == 0.0f && words.rim[2] == 0.0f && words.rim[3] == 0.6f);
+    assert(btbh_cel_rim_sun(&look, 10.0f) == 0.5f && btbh_cel_rim_sun(NULL, 0.0f) == 1.0f);
+    btbh_gpu_scene_cel_look_defaults(&look);
 
     /* Two bands: the first threshold twice, the first and last shades (the last twice). The zero values. */
     look.band_count = 2u;
@@ -334,7 +385,7 @@ static void check_frame_words(void) {
     look.rim_color[0] = 0.5f;
     look.rim_strength = 2.0f;
     look.flags &= ~(uint32_t)BTBH_GPU_SCENE_CEL_AO_STEPS;
-    btbh_cel_pack(&look, &words);
+    btbh_cel_pack(&look, 1.8f, &words);
     assert(words.bands[0] == 0.2f && words.bands[1] == 0.2f && words.bands[2] == 1.0f / 32.0f);
     assert(words.shades[0] == 0.35f && words.shades[1] == 1.0f && words.shades[2] == 1.0f);
     assert(words.rim[0] == 1.0f && words.rim[1] == 2.0f && words.rim[3] == 0.6f && words.ambient[3] == 0.05f);
@@ -373,15 +424,16 @@ static void check_frame_words(void) {
     assert(btbh_cel_tone_start(&look, BTBH_GPU_SCENE_TONEMAP_ACES) == 0.0f);
     assert(btbh_cel_tone_start(NULL, BTBH_GPU_SCENE_TONEMAP_PBR_NEUTRAL) == 0.0f);
 
-    printf("frame words: zero without a shading bit, the band words, two bands, the zero values, the grading, "
-           "the start and the steps with their bits, the tone fields PBR Neutral's (0 under Reinhard and ACES)\n");
+    printf("frame words: zero without a shading bit, the band words, two bands, the zero values, the highlight's "
+           "knee, the rim with the sun, the grading, the start and the steps with their bits, the tone fields PBR "
+           "Neutral's (0 under Reinhard and ACES)\n");
 }
 
 static void check_arithmetic(void) {
     BTBHGPUSceneCelLook look;
     btbh_gpu_scene_cel_look_defaults(&look);
     BTBHGPUCelUniforms words;
-    btbh_cel_pack(&look, &words);
+    btbh_cel_pack(&look, 1.8f, &words);
     float position = -1.0f;
     /* Three bands: each shade inside its band, the positions 0, 0.5 and 1; the edges between. */
     assert(btbh_cel_band(&words, 0.0f, &position) == 0.35f && position == 0.0f);
@@ -401,7 +453,7 @@ static void check_arithmetic(void) {
     /* Two bands. */
     look.band_count = 2u;
     look.band_thresholds[0] = 0.5f;
-    btbh_cel_pack(&look, &words);
+    btbh_cel_pack(&look, 1.8f, &words);
     assert(btbh_cel_band(&words, 0.3f, &position) == 0.35f && position == 0.0f);
     assert(fabsf(btbh_cel_band(&words, 0.7f, &position) - 1.0f) < 1.0e-6f && position == 1.0f);
     /* Thresholds at the ends (R1): the edges stay inside 0..1, so x = 0 is wholly in the darkest band and x = 1 in the
@@ -410,18 +462,38 @@ static void check_arithmetic(void) {
     look.band_thresholds[0] = 0.0f;
     look.band_thresholds[1] = 1.0f;
     look.band_softness = 0.5f;
-    btbh_cel_pack(&look, &words);
+    btbh_cel_pack(&look, 1.8f, &words);
     assert(btbh_cel_band(&words, 0.0f, &position) == 0.35f && position == 0.0f);
     assert(fabsf(btbh_cel_band(&words, 1.0f, &position) - 1.0f) < 1.0e-6f && position == 1.0f);
     look.band_thresholds[0] = 0.02f;
     look.band_thresholds[1] = 0.98f;
     look.band_softness = 0.0f;
-    btbh_cel_pack(&look, &words);
+    btbh_cel_pack(&look, 1.8f, &words);
     assert(btbh_cel_band(&words, 0.0f, &position) == 0.35f && position == 0.0f);
     assert(fabsf(btbh_cel_band(&words, 1.0f, &position) - 1.0f) < 1.0e-6f && position == 1.0f);
     assert(btbh_cel_edge(0.0f, 0.25f, 0.0f) == 0.0f && btbh_cel_edge(0.0f, 0.25f, 0.25f) == 1.0f);
     assert(btbh_cel_edge(1.0f, 0.25f, 1.0f) == 1.0f && btbh_cel_edge(1.0f, 0.25f, 0.75f) == 0.0f);
     assert(fabsf(btbh_cel_edge(0.5f, 0.1f, 0.5f) - 0.5f) < 1.0e-6f);
+
+    /* The highlight's roughness scale (decision 24): full up to the knee (0.5 by default), then (0.5 / roughness)^4,
+       a sixteenth at 1; knee 1 every roughness at full (0.44.0's highlight); the roughness clamped to 0.02. */
+    btbh_gpu_scene_cel_look_defaults(&look);
+    btbh_cel_pack(&look, 1.8f, &words);
+    assert(btbh_cel_specular_scale(&words, 0.0f) == 1.0f && btbh_cel_specular_scale(&words, 0.3f) == 1.0f);
+    assert(btbh_cel_specular_scale(&words, 0.5f) == 1.0f);
+    assert(fabsf(btbh_cel_specular_scale(&words, 0.8f) - 0.0625f / 0.4096f) < 1.0e-6f);
+    assert(fabsf(btbh_cel_specular_scale(&words, 1.0f) - 0.0625f) < 1.0e-7f);
+    previous = 2.0f;
+    for (int step = 0; step <= 100; ++step) {
+        const float value = btbh_cel_specular_scale(&words, (float)step / 100.0f);
+        assert(value <= previous && value > 0.0f);
+        previous = value;
+    }
+    look.specular_roughness = 1.0f;
+    btbh_cel_pack(&look, 1.8f, &words);
+    for (int step = 0; step <= 100; ++step) {
+        assert(btbh_cel_specular_scale(&words, (float)step / 100.0f) == 1.0f);
+    }
 
     /* The AO steps. */
     assert(btbh_cel_steps(0.37f, 0.0f) == 0.37f);
@@ -510,8 +582,8 @@ static void check_arithmetic(void) {
     const float luma = 0.2126f * dull[0] + 0.7152f * dull[1] + 0.0722f * dull[2];
     btbh_cel_vibrance(dull, 0.5f);
     assert(dull[0] - luma > 0.5f - luma && luma - dull[1] > luma - 0.4f);
-    printf("arithmetic: the bands, two bands, thresholds at 0 and 1, the AO steps (1/n .. 1), the posterize (1/n .. 1, "
-           "black only for black, the hue kept), the vibrance (grey kept)\n");
+    printf("arithmetic: the bands, two bands, thresholds at 0 and 1, the highlight's roughness scale, the AO steps "
+           "(1/n .. 1), the posterize (1/n .. 1, black only for black, the hue kept), the vibrance (grey kept)\n");
 }
 
 static void check_hdr_knee(void) {

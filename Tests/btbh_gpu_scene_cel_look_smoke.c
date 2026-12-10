@@ -42,6 +42,18 @@
  *   but the lit one, prewarmed with the look off and without the bit, makes no pipeline and loads no shader in a
  *   prewarm and a frame with the shading items; the lit plane after them makes its twin. (With 0.44.0's routing the
  *   first plane makes its twin: the check fails.)
+ * - The highlight and roughness (decision 24, 0.45.0): on the sun-lit sphere, roughness 0.3 draws the same frame with
+ *   specular_roughness 0 (0.5) and 1 (every roughness at full, 0.44.0's highlight); at roughness 0.8 the disc keeps
+ *   under 0.4 of its light over the lit band with the knee at 0.5 (the lobe's peak: (0.5 / 0.8)^4 = 0.15), more than 0.
+ * - The wet sheen (decision 24): a GROUND plane wet (surface_wetness 1) under the sun's mirror image keeps at least
+ *   half its sheen's pixels (40 levels over the median) with SPECULAR at strength 0 and 4 against the GGX highlights;
+ *   dry, strength 0 draws no highlight (0.44.0 drew none wet either: the check fails with its twins).
+ * - The face normal (decision 25): two bands with their threshold at the ground's N.L; a normal-mapped plane (normal
+ *   detail 1) and tiles whose vertex normals lean (normal detail 0, v2's kit) spread over 40 levels without
+ *   BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL and under 5 with it, the same at either normal detail, without a
+ *   shadow and with the sun's; the bit is ignored without a look and with NO_CEL; flags3 bit 1 is refused.
+ * - The rim with the sun (decision 26): rim_sun_energy at the frame's sun draws the frame of 0; at twice it a rim
+ *   between none and full; at a sun of 0 the frame without RIM, where 0 keeps the rim.
  * - BTBH_SMOKE_BENCH=1 (after the checks; =cel, the bench alone): eight coplanar screen-filling lit layers
  *   (LESS_EQUAL: every layer shades every pixel) under the sun's soft shadow at 1920x1080 and 960x600, PBR Neutral, the
  *   look off, on (the starting set) and (with the baseline shaders) off through those, and on through them too when
@@ -49,7 +61,9 @@
  *   over eight is the cost per screen of lit surface. BTBH_CEL_BENCH_LAYERS=1..8 draws fewer layers
  *   (the frame's post tail weighs more), BTBH_CEL_BENCH_AO=1 or 2 adds the SSAO or the HBAO (their resolves),
  *   BTBH_CEL_BENCH_NO_CEL=1 or 2 marks every other layer or every layer NO_CEL (batches the look leaves alone, which
- *   since 0.45.0 draw with their full files: decision 23).
+ *   since 0.45.0 draw with their full files: decision 23), BTBH_CEL_BENCH_FACE=1 marks every layer
+ *   FLAGS3_CEL_FACE_NORMAL, BTBH_CEL_BENCH_WET=1 wets the frame (surface_wetness 1, every layer GROUND) and
+ *   BTBH_CEL_BENCH_NO_SPECULAR=1 draws the starting set without SPECULAR (v2's looks leave it off).
  * - BTBH_CEL_LOOK_DUMP=<dir> writes the pictures.
  *
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
@@ -122,6 +136,7 @@ typedef struct SmokeWindow {
     BTBHGPUTexture *normal;             /* unit normals, tilted up to about 20 degrees */
     BTBHGPUTexture *flow;               /* a 4 x 4 water flow map that moves nothing (a 0) */
     BTBHGPUCustomMesh *plane;
+    BTBHGPUCustomMesh *tiles;           /* the plane with its vertex normals leaning (v2's kit tiles) */
     BTBHGPUCustomMesh *sphere;
     BTBHGPUCustomMesh *box;
     BTBHGPUTexture *lut;                /* the identity table (512 x 512, 64 tiles of 64 x 64) */
@@ -471,6 +486,25 @@ static MeshData plane_data(void) {
             const uint32_t wound[6] = { a, b, d, a, d, c };
             memcpy(&data.indices[cursor], wound, sizeof(wound));
             cursor += 6u;
+        }
+    }
+    return data;
+}
+
+/* The plane with its vertex normals leaning, as a kit's tiles' do (RFC 0036 decision 25, v2's checker): each vertex's
+   normal about 11 degrees off up, toward +x or -x by a checker of the vertices and toward +z or -z by their rows, so
+   the interpolated normal wanders across every quad while the faces stay flat. */
+static MeshData tiles_data(void) {
+    MeshData data = plane_data();
+    const uint32_t quads = PLANE_QUADS;
+    for (uint32_t l = 0u; l <= quads; ++l) {
+        for (uint32_t k = 0u; k <= quads; ++k) {
+            float *vertex = &data.vertices[((size_t)l * (quads + 1u) + k) * FLOATS];
+            float normal[3] = { (k + l) % 2u == 0u ? 0.14f : -0.14f, 1.0f, l % 2u == 0u ? 0.14f : -0.14f };
+            normalize3(normal);
+            vertex[3] = normal[0];
+            vertex[4] = normal[1];
+            vertex[5] = normal[2];
         }
     }
     return data;
@@ -1716,6 +1750,295 @@ static void check_sun_fade(SmokeWindow *smoke) {
     set_look(smoke, NULL);
 }
 
+/* ------------------------------------------------------------------------------- 0.45.0: v2's three look notes */
+
+/* The median of the picture's green channel. */
+static uint32_t green_median(const uint8_t *pixels) {
+    uint32_t histogram[256];
+    memset(histogram, 0, sizeof(histogram));
+    for (uint32_t index = 0u; index < TEXELS; ++index) {
+        histogram[pixels[index * 4u + 1u]] += 1u;
+    }
+    uint32_t seen = 0u;
+    for (uint32_t value = 0u; value < 256u; ++value) {
+        seen += histogram[value];
+        if (seen * 2u >= TEXELS) {
+            return value;
+        }
+    }
+    return 255u;
+}
+
+/* How many pixels' green is `level` or more. */
+static uint32_t green_above(const uint8_t *pixels, uint32_t level) {
+    uint32_t count = 0u;
+    for (uint32_t index = 0u; index < TEXELS; ++index) {
+        count += pixels[index * 4u + 1u] >= level ? 1u : 0u;
+    }
+    return count;
+}
+
+/* The largest and the smallest green of the picture. */
+static int green_spread(const uint8_t *pixels) {
+    int low = 255;
+    int high = 0;
+    for (uint32_t index = 0u; index < TEXELS; ++index) {
+        const int green = pixels[index * 4u + 1u];
+        low = green < low ? green : low;
+        high = green > high ? green : high;
+    }
+    return high - low;
+}
+
+/* The sum over the picture of how much brighter `lit` is than `base` (green, in levels; darker pixels count 0). */
+static uint64_t green_gain(const uint8_t *lit, const uint8_t *base) {
+    uint64_t gain = 0u;
+    for (uint32_t index = 0u; index < TEXELS; ++index) {
+        const int delta = (int)lit[index * 4u + 1u] - (int)base[index * 4u + 1u];
+        gain += delta > 0 ? (uint64_t)delta : 0u;
+    }
+    return gain;
+}
+
+/* Decision 24: SPECULAR's hard highlight scales with the GGX lobe's peak, full up to specular_roughness (0 means 0.5).
+   On the sphere lit by the sun alone, a glossy sphere (0.3) draws the same frame with the knee at 0.5 and at 1
+   (0.44.0's highlight); a rough one (0.8) keeps its disc but much fainter, by about (0.5 / 0.8)^4 = 0.15 of its light
+   over the lit band. */
+static void check_roughness(SmokeWindow *smoke) {
+    Scene scene;
+    sphere_scene(smoke, &scene);
+    BTBHGPUSceneCelLook look;
+    btbh_gpu_scene_cel_look_defaults(&look);
+    look.flags = BTBH_GPU_SCENE_CEL_BANDS | BTBH_GPU_SCENE_CEL_SPECULAR;
+    look.specular_strength = 4.0f;
+    look.specular_roughness = 0.0f;
+    BTBHGPUSceneCelLook full = look;
+    full.specular_roughness = 1.0f;
+    BTBHGPUSceneCelLook none = look;
+    none.specular_strength = 0.0f;
+
+    uint8_t *glossy_knee = render(smoke, &scene, &look);
+    uint8_t *glossy_full = render(smoke, &scene, &full);
+    expect_same("the highlight on roughness 0.3: the knee at 0.5 against 1", glossy_knee, glossy_full);
+
+    scene.batches[0].roughness = 0.8f;
+    uint8_t *rough_none = render(smoke, &scene, &none);
+    uint8_t *rough_knee = render(smoke, &scene, &look);
+    uint8_t *rough_full = render(smoke, &scene, &full);
+    const uint64_t gain_knee = green_gain(rough_knee, rough_none);
+    const uint64_t gain_full = green_gain(rough_full, rough_none);
+    const double ratio = gain_full > 0u ? (double)gain_knee / (double)gain_full : 1.0;
+    printf("highlight and roughness: 0.3 the same with the knee at 0.5 and 1; 0.8: %llu levels over the lit band at "
+           "full strength (0.44.0's), %llu with the knee at 0.5 (%.3f of it, the peak's (0.5/0.8)^4 = 0.153)\n",
+        (unsigned long long)gain_full, (unsigned long long)gain_knee, ratio);
+    dump("highlight-rough-full", rough_full);
+    dump("highlight-rough-knee", rough_knee);
+    assert(gain_full > 2000u);
+    assert(gain_knee > 0u && ratio < 0.4);
+    free(rough_full);
+    free(rough_knee);
+    free(rough_none);
+    free(glossy_full);
+    free(glossy_knee);
+    set_look(smoke, NULL);
+}
+
+/* A wet street's sheen: the plane (GROUND detail, grey) seen from above with the sun where the camera sees its mirror
+   image at the picture's middle, no ambient. */
+static void sheen_scene(const SmokeWindow *smoke, float wetness, Scene *scene) {
+    memset(scene, 0, sizeof(*scene));
+    scene->name = wetness > 0.0f ? "wet plane" : "dry plane";
+    const float eye[3] = { 0.0f, 3.0f, 4.0f };
+    const float centre[3] = { 0.0f, 0.0f, 0.0f };
+    scene->camera = look_at(eye, centre, 0.95f, 1.0f, NULL);
+    const float sun[3] = { 0.0f, 6.0f, -8.0f };
+    scene->lighting = scene_lighting(sun, 0.0f, true, false);
+    scene->lighting.surface_wetness = wetness;
+    scene->post = scene_post(BTBH_GPU_SCENE_TONEMAP_REINHARD);
+    BTBHGPUSceneGeometryBatch plane = base_batch();
+    plane.custom_mesh = smoke->plane;
+    plane.albedo_red = plane.albedo_green = plane.albedo_blue = 110u;
+    plane.detail_parameters[2] = 1.0f;
+    plane.detail_parameters[3] = (float)BTBH_GPU_SCENE_DETAIL_GROUND;
+    plane.first_instance = add_instance(scene, 0.0f, 0.0f, 0.0f, 1.0f, white_colour);
+    (void)add_batch(scene, plane);
+}
+
+/* Decision 24: under SPECULAR a surface's wet share keeps its GGX lobe. On the wet plane the sun's sheen (the pixels
+   40 levels over the median) is there with the GGX highlights (SPECULAR off), and stays with SPECULAR at strength 0
+   and 4 (0.44.0: strength 0 drew none at all); on the dry plane strength 0 draws no highlight. */
+static void check_wet_sheen(SmokeWindow *smoke) {
+    BTBHGPUSceneCelLook ggx;
+    btbh_gpu_scene_cel_look_defaults(&ggx);
+    ggx.flags = BTBH_GPU_SCENE_CEL_BANDS;
+    BTBHGPUSceneCelLook dull = ggx;
+    dull.flags |= BTBH_GPU_SCENE_CEL_SPECULAR;
+    dull.specular_strength = 0.0f;
+    BTBHGPUSceneCelLook hard = dull;
+    hard.specular_strength = 4.0f;
+    Scene dry;
+    sheen_scene(smoke, 0.0f, &dry);
+    Scene wet;
+    sheen_scene(smoke, 1.0f, &wet);
+    uint8_t *dry_dull = render(smoke, &dry, &dull);
+    uint8_t *wet_ggx = render(smoke, &wet, &ggx);
+    uint8_t *wet_dull = render(smoke, &wet, &dull);
+    uint8_t *wet_hard = render(smoke, &wet, &hard);
+    const uint32_t dry_median = green_median(dry_dull);
+    const uint32_t wet_median = green_median(wet_ggx);
+    const uint32_t dry_sheen = green_above(dry_dull, dry_median + 40u);
+    const uint32_t ggx_sheen = green_above(wet_ggx, wet_median + 40u);
+    const uint32_t dull_sheen = green_above(wet_dull, green_median(wet_dull) + 40u);
+    const uint32_t hard_sheen = green_above(wet_hard, green_median(wet_hard) + 40u);
+    printf("wet sheen: the sun's mirror image on the wet plane, %u pixels 40 levels over the median with the GGX "
+           "highlights, %u with SPECULAR at strength 0, %u at 4; on the dry plane at strength 0, %u\n",
+        ggx_sheen, dull_sheen, hard_sheen, dry_sheen);
+    dump("sheen-dry-strength0", dry_dull);
+    dump("sheen-wet-ggx", wet_ggx);
+    dump("sheen-wet-strength0", wet_dull);
+    dump("sheen-wet-strength4", wet_hard);
+    assert(ggx_sheen >= 30u);
+    assert(dull_sheen * 2u >= ggx_sheen && hard_sheen * 2u >= ggx_sheen);
+    assert(dry_sheen == 0u);
+    free(wet_hard);
+    free(wet_dull);
+    free(wet_ggx);
+    free(dry_dull);
+    set_look(smoke, NULL);
+}
+
+/* A flat grey ground seen from straight above (the picture all ground), lit by the sun alone at 30 degrees: flat ground
+   takes N.L 0.5, the look's two bands' threshold. `mesh` the plane or the tiles; `normal_map` the smoke's; `shadows`
+   the sun's shadow (a shadowed file) or none (the _unshadowed files). */
+static void ground_scene(
+    const SmokeWindow *smoke, BTBHGPUCustomMesh *mesh, bool normal_map, bool shadows, Scene *scene) {
+    memset(scene, 0, sizeof(*scene));
+    scene->name = mesh == smoke->tiles ? "tiled" : "normal-mapped";
+    const float eye[3] = { 0.0f, 6.0f, 0.8f };
+    const float centre[3] = { 0.0f, 0.0f, 0.0f };
+    scene->camera = look_at(eye, centre, 0.9f, 1.0f, NULL);
+    const float sun[3] = { 6.92820323f, 4.0f, 0.0f };
+    scene->lighting = scene_lighting(sun, 0.0f, true, shadows);
+    scene->post = scene_post(BTBH_GPU_SCENE_TONEMAP_REINHARD);
+    BTBHGPUSceneGeometryBatch ground = base_batch();
+    ground.custom_mesh = mesh;
+    ground.normal_texture = normal_map ? smoke->normal : NULL;
+    ground.albedo_red = ground.albedo_green = ground.albedo_blue = 170u;
+    ground.first_instance = add_instance(scene, 0.0f, 0.0f, 0.0f, 1.0f, white_colour);
+    (void)add_batch(scene, ground);
+}
+
+/* Decision 25: BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL bands the face's own normal. Two bands with their threshold
+   at the ground's N.L: the normal-mapped ground (normal detail 1) and the tiles (whose vertex normals lean, normal
+   detail 0: v2's kit) break into both bands without the bit (a checker of the two); with it each is one flat level
+   whatever the normal detail; without a shadow (the _unshadowed twin) and with the sun's (a shadowed twin).
+   Ignored without a look and with NO_CEL; an unknown flags3 bit is refused. */
+static void check_face_normal(SmokeWindow *smoke) {
+    BTBHGPUSceneCelLook look;
+    btbh_gpu_scene_cel_look_defaults(&look);
+    look.flags = BTBH_GPU_SCENE_CEL_BANDS | BTBH_GPU_SCENE_CEL_SPECULAR;
+    look.specular_strength = 0.0f;
+    look.band_count = 2u;
+    look.band_thresholds[0] = 0.5f;
+    look.band_softness = 0.02f;
+    static const char *const names[2] = { "normal-map", "tiles" };
+    for (int which = 0; which < 4; ++which) {
+        const bool tiles = (which & 1) != 0;
+        const bool shadows = which >= 2;
+        Scene scene;
+        ground_scene(smoke, tiles ? smoke->tiles : smoke->plane, !tiles, shadows, &scene);
+        look.normal_detail = tiles ? 0.0f : 1.0f;
+        uint8_t *blend = render(smoke, &scene, &look);
+        scene.batches[0].flags3 = BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL;
+        uint8_t *face = render(smoke, &scene, &look);
+        look.normal_detail = tiles ? 1.0f : 0.0f;
+        uint8_t *face_other_detail = render(smoke, &scene, &look);
+        const int blend_spread = green_spread(blend);
+        const int face_spread = green_spread(face);
+        const char *const shadow = shadows ? " under the sun's shadow" : "";
+        printf("face normal, the %s ground%s at the band's threshold: green spread %d with the blend (normal detail "
+               "%d), %d with the face's normal\n", scene.name, shadow, blend_spread, tiles ? 0 : 1, face_spread);
+        if (!shadows) {
+            char name[64];
+            (void)snprintf(name, sizeof(name), "face-%s-blend", names[which & 1]);
+            dump(name, blend);
+            (void)snprintf(name, sizeof(name), "face-%s-face", names[which & 1]);
+            dump(name, face);
+        }
+        assert(blend_spread >= 40 && face_spread <= 4);
+        char what[128];
+        (void)snprintf(what, sizeof(what), "the %s ground%s: the face's normal at normal detail 0 and 1", scene.name,
+            shadow);
+        expect_same(what, face, face_other_detail);
+        if (which == 1) {
+            /* Ignored without a look and with NO_CEL (the look-off frame); an unknown bit refused. */
+            scene.batches[0].flags3 = 0u;
+            uint8_t *off = render(smoke, &scene, NULL);
+            scene.batches[0].flags3 = BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL;
+            uint8_t *off_bit = render(smoke, &scene, NULL);
+            expect_same("the face bit without a look", off, off_bit);
+            scene.batches[0].flags |= BTBH_GPU_SCENE_BATCH_NO_CEL;
+            uint8_t *no_cel_bit = render(smoke, &scene, &look);
+            expect_same("the face bit with NO_CEL", off, no_cel_bit);
+            scene.batches[0].flags &= (uint8_t)~BTBH_GPU_SCENE_BATCH_NO_CEL;
+            scene.batches[0].flags3 = (uint8_t)(BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL | (1u << 1));
+            BTBHGPUSceneReport report;
+            assert(render_with(smoke, &scene, &report) == BTBH_GPU_INVALID_ARGUMENT);
+            free(no_cel_bit);
+            free(off_bit);
+            free(off);
+        }
+        free(face_other_detail);
+        free(face);
+        free(blend);
+    }
+    printf("face normal: ignored without a look and with NO_CEL; flags3 bit 1 refused\n");
+    set_look(smoke, NULL);
+}
+
+/* Decision 26: rim_sun_energy ties RIM to the frame's sun. On the street (the sun 1.8): rim_sun_energy 1.8 draws the
+   same frame as 0 (the rim whatever the sun); 3.6 a weaker rim; at a sun of 0 the frame without RIM, where 0 keeps
+   the rim lit (0.44.0's night). */
+static void check_rim_sun(SmokeWindow *smoke) {
+    Scene scene;
+    street_scene(smoke, false, &scene);
+    BTBHGPUSceneCelLook look = shading_look();
+    BTBHGPUSceneCelLook tied = look;
+    tied.rim_sun_energy = 1.8f;
+    BTBHGPUSceneCelLook half = look;
+    half.rim_sun_energy = 3.6f;
+    BTBHGPUSceneCelLook rimless = look;
+    rimless.flags &= ~(uint32_t)BTBH_GPU_SCENE_CEL_RIM;
+    uint8_t *day = render(smoke, &scene, &look);
+    uint8_t *day_tied = render(smoke, &scene, &tied);
+    uint8_t *day_half = render(smoke, &scene, &half);
+    uint8_t *day_rimless = render(smoke, &scene, &rimless);
+    expect_same("the rim at its full sun", day, day_tied);
+    const Difference weaker = compare_pictures(day, day_half);
+    const Difference from_none = compare_pictures(day_rimless, day_half);
+    assert(weaker.any > 50u && from_none.any > 50u);
+    scene.lighting.directional_energy = 0.0f;
+    uint8_t *night = render(smoke, &scene, &look);
+    uint8_t *night_tied = render(smoke, &scene, &tied);
+    uint8_t *night_rimless = render(smoke, &scene, &rimless);
+    expect_same("the rim tied to a sun of 0", night_tied, night_rimless);
+    const Difference lit = compare_pictures(night, night_rimless);
+    printf("rim and sun: tied at its full sun the same frame; at half its sun %u pixels from the full rim and %u from "
+           "none; at a sun of 0 the frame without RIM, where the untied rim changes %u pixels\n", weaker.any,
+        from_none.any, lit.any);
+    dump("rim-night-untied", night);
+    dump("rim-night-tied", night_tied);
+    assert(lit.any > 50u);
+    free(night_rimless);
+    free(night_tied);
+    free(night);
+    free(day_rimless);
+    free(day_half);
+    free(day_tied);
+    free(day);
+    set_look(smoke, NULL);
+}
+
 static BTBHGPUResult prewarm_scene(const SmokeWindow *smoke, const Scene *scene, BTBHGPUSceneReport *report) {
     memset(report, 0, sizeof(*report));
     const ShaderSet *set = &smoke->shaders;
@@ -2119,6 +2442,10 @@ static uint32_t bench_layers = BENCH_LAYERS;
 static uint8_t bench_ao = 0u;
 /* 1: every other layer (the odd ones) carries NO_CEL; 2: every layer. */
 static uint32_t bench_no_cel = 0u;
+/* BTBH_CEL_BENCH_FACE=1: every layer carries FLAGS3_CEL_FACE_NORMAL (decision 25); BTBH_CEL_BENCH_WET=1: the frame's
+   surface_wetness 1 on GROUND layers (decision 24's wet share: every pixel wet, in puddles or between them). */
+static bool bench_face = false;
+static bool bench_wet = false;
 /* The baseline shaders hold the _cel twins (0.44.0's or later): the bench times their look on too (main sets it). */
 static bool bench_baseline_cel = false;
 
@@ -2157,9 +2484,17 @@ static void bench_turn(BenchConfig *config, BTBHGPUTexture *target) {
         if (bench_no_cel == 2u || (bench_no_cel == 1u && layer % 2u == 1u)) {
             batches[layer].flags |= BTBH_GPU_SCENE_BATCH_NO_CEL;
         }
+        if (bench_face) {
+            batches[layer].flags3 = BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL;
+        }
+        if (bench_wet) {
+            batches[layer].detail_parameters[2] = 1.0f;
+            batches[layer].detail_parameters[3] = (float)BTBH_GPU_SCENE_DETAIL_GROUND;
+        }
     }
     const float sun[3] = { 4.0f, 9.0f, 3.0f };
-    const BTBHGPUSceneLighting lighting = scene_lighting(sun, 0.35f, false, true);
+    BTBHGPUSceneLighting lighting = scene_lighting(sun, 0.35f, false, true);
+    lighting.surface_wetness = bench_wet ? 1.0f : 0.0f;
     BTBHGPUScenePost post = scene_post(BTBH_GPU_SCENE_TONEMAP_PBR_NEUTRAL);
     if (bench_ao != 0u) {
         post.ssao_enabled = bench_ao;
@@ -2214,6 +2549,16 @@ static void bench_cel(SmokeWindow *smoke, SmokeWindow *baseline) {
     if (no_cel != NULL && (strcmp(no_cel, "1") == 0 || strcmp(no_cel, "2") == 0)) {
         bench_no_cel = (uint32_t)atoi(no_cel);
     }
+    const char *face = SDL_getenv("BTBH_CEL_BENCH_FACE");
+    bench_face = face != NULL && strcmp(face, "1") == 0;
+    const char *wet = SDL_getenv("BTBH_CEL_BENCH_WET");
+    bench_wet = wet != NULL && strcmp(wet, "1") == 0;
+    /* BTBH_CEL_BENCH_NO_SPECULAR=1: the starting set without SPECULAR (Be The Bullet Hell v2's looks leave it off). */
+    const char *no_specular = SDL_getenv("BTBH_CEL_BENCH_NO_SPECULAR");
+    const bool bench_no_specular = no_specular != NULL && strcmp(no_specular, "1") == 0;
+    if (bench_no_specular) {
+        look.flags &= ~(uint32_t)BTBH_GPU_SCENE_CEL_SPECULAR;
+    }
     static const uint32_t sizes[2][2] = { { 1920u, 1080u }, { 960u, 600u } };
     for (uint32_t size = 0u; size < 2u; ++size) {
         BTBHGPUTextureReport texture_report;
@@ -2238,10 +2583,12 @@ static void bench_cel(SmokeWindow *smoke, SmokeWindow *baseline) {
                 bench_turn(&configs[index], index >= 2u ? baseline_target : target);
             }
         }
-        printf("bench on %s, %ux%u, PBR Neutral, the sun's soft shadow%s, %u coplanar screen-filling lit layers "
-            "(LESS_EQUAL%s), %d turns of %d frames:\n", device_name, sizes[size][0], sizes[size][1],
-            bench_ao == 1u ? ", the SSAO" : (bench_ao == 2u ? ", the HBAO" : ""), bench_layers,
+        printf("bench on %s, %ux%u, PBR Neutral, the sun's soft shadow%s%s, %u coplanar screen-filling lit layers "
+            "(LESS_EQUAL%s%s)%s, %d turns of %d frames:\n", device_name, sizes[size][0], sizes[size][1],
+            bench_ao == 1u ? ", the SSAO" : (bench_ao == 2u ? ", the HBAO" : ""), bench_wet ? ", wet ground" : "",
+            bench_layers,
             bench_no_cel == 1u ? ", every other one NO_CEL" : (bench_no_cel == 2u ? ", every one NO_CEL" : ""),
+            bench_face ? ", the face's band normal" : "", bench_no_specular ? ", the look without SPECULAR" : "",
             BENCH_ROUNDS, BENCH_FRAMES);
         double fastest[4];
         for (uint32_t index = 0u; index < config_count; ++index) {
@@ -2335,6 +2682,9 @@ static void open_smoke_window_shown(SmokeWindow *smoke, BTBHGPUDevice *device, c
     MeshData data = plane_data();
     smoke->plane = create_mesh(smoke->window, &data);
     mesh_data_free(&data);
+    data = tiles_data();
+    smoke->tiles = create_mesh(smoke->window, &data);
+    mesh_data_free(&data);
     data = sphere_data(32u, 48u);
     smoke->sphere = create_mesh(smoke->window, &data);
     mesh_data_free(&data);
@@ -2373,6 +2723,7 @@ static void close_smoke_window(SmokeWindow *smoke) {
     btbh_gpu_texture_destroy(smoke->lut);
     btbh_gpu_custom_mesh_destroy(smoke->box);
     btbh_gpu_custom_mesh_destroy(smoke->sphere);
+    btbh_gpu_custom_mesh_destroy(smoke->tiles);
     btbh_gpu_custom_mesh_destroy(smoke->plane);
     btbh_gpu_texture_destroy(smoke->flow);
     btbh_gpu_texture_destroy(smoke->normal);
@@ -2432,6 +2783,10 @@ int main(void) {
         check_ao_steps(&smoke);
         check_views(&smoke);
         check_sun_fade(&smoke);
+        check_roughness(&smoke);
+        check_wet_sheen(&smoke);
+        check_face_normal(&smoke);
+        check_rim_sun(&smoke);
         check_tone_fields(&smoke);
         check_prewarm(device);
         check_twins(device);

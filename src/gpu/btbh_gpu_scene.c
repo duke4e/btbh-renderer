@@ -8726,6 +8726,7 @@ static bool btbh_gpu_scene_validate_batches(
                 BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE |
                 BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE
             )) == 0u &&
+            (batch->flags3 & ~(uint32_t)BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL) == 0u &&
             btbh_gpu_scene_detail_parameters_valid(batch->detail_parameters) &&
             (batch->albedo_texture == NULL ||
              (batch->albedo_texture->owner == window &&
@@ -9327,7 +9328,7 @@ bool btbh_gpu_scene_batch_continues_run(
         BTBH_GPU_SCENE_RUN_SAME(detail_parameters) &&
         BTBH_GPU_SCENE_RUN_SAME(ssao_mode) &&
         BTBH_GPU_SCENE_RUN_SAME(flags) &&
-        BTBH_GPU_SCENE_RUN_SAME(ssao_reserved) &&
+        BTBH_GPU_SCENE_RUN_SAME(flags3) &&
         BTBH_GPU_SCENE_RUN_SAME(animation_library) &&
         BTBH_GPU_SCENE_RUN_SAME(animation_pose) &&
         BTBH_GPU_SCENE_RUN_SAME(animation_index) &&
@@ -9622,6 +9623,7 @@ static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_cover_cel_fields[] = 
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverCelUniforms, cel.tint),
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverCelUniforms, cel.ambient),
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverCelUniforms, cel.rim),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverCelUniforms, cel.options),
 };
 
 static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_particle_fields[] = {
@@ -13223,8 +13225,8 @@ typedef struct BTBHGPUSceneFrameSetup {
     BTBHGPUCoverUniforms cover_uniforms;
     /* RFC 0036 (since 0.44.0): the window's cel look's shading bits the frame's opaque draws take (btbh_cel_shading; 0
        on a lean frame, whose files don't read them, and without a look) and fragment slot 3's whole block for the _cel
-       twins: the cover's (cover_uniforms) and the look's words (btbh_cel_pack), the same for every pass and view of
-       the frame. */
+       twins: the cover's (cover_uniforms) and the look's words (btbh_cel_pack; since 0.45.0 with the frame's sun, RIM's
+       share), the same for every pass and view of the frame. */
     uint32_t cel_shading;
     BTBHGPUCoverCelUniforms slot3_uniforms;
     /* RFC 0036 (0.44.0, decision 19): the frame draws with the _cel twins (cel_shading isn't 0: never on a lean
@@ -16079,7 +16081,8 @@ static bool btbh_gpu_scene_prepare_frame(
     /* RFC 0036: the cel look's shading (a lean frame ignores it: decision 9) and slot 3's block. */
     setup->cel_shading = lean_frame ? 0u : btbh_cel_shading(&window->cel_look);
     setup->slot3_uniforms.cover = setup->cover_uniforms;
-    btbh_cel_pack(setup->cel_shading != 0u ? &window->cel_look : NULL, &setup->slot3_uniforms.cel);
+    btbh_cel_pack(setup->cel_shading != 0u ? &window->cel_look : NULL, lighting->directional_energy,
+        &setup->slot3_uniforms.cel);
     /* (Decision 19: the _cel twins with a shading bit, since 0.45.0 for the batches the look shades, decision 23;
        0.43.0's files without.) */
     setup->cel_files = setup->cel_shading != 0u;
@@ -23401,9 +23404,13 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     /* BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR (since 0.11.0): the instance's custom x scales its
                        light (production_light_factor.hlsli; the fast unlit shader reads it too). */
                     (btbh_gpu_scene_light_factor(batch) ? 512u : 0u) |
-                    /* RFC 0036 (0.44.0): bit 11, the draw takes the cel look (production_model.frag's cel path). */
+                    /* RFC 0036 (0.44.0): bit 11, the draw takes the cel look (production_model.frag's cel path); with
+                       it (0.45.0, decision 25) bit 12, the batch's band normal is its face's. */
                     (btbh_gpu_scene_batch_cel(batch, setup.cel_shading, setup.lean_set, transparent_phase)
-                        ? BTBH_CEL_DRAW_BIT
+                        ? BTBH_CEL_DRAW_BIT |
+                            ((batch->flags3 & BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL) != 0u
+                                ? BTBH_CEL_FACE_NORMAL_BIT
+                                : 0u)
                         : 0u);
                 /* RFC 0016: a prepassed batch's cut-off is 0 (refused above it), so the scene shader's discard could
                    only take a fragment whose albedo alpha is negative (host data), and one the prepass drew would leave
