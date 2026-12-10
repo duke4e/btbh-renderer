@@ -77,7 +77,57 @@ alternating; six runs under the machine's perf lock, no `v2-game.exe` or build r
   `BTBH_GPU_SCENE_RUNS=verify`, runs off, views), 1684 in all, pixel for pixel as 0.44.0's library and shaders drew
   them. `check.ps1`: all checks passed (102 of 102 tests).
 
-### 0.44.0: The cel look, phase 1 (RFC 0036, v2's toon look)
+## [0.44.0] — 2026-12-10
+
+0.44.0: the cel look for Be The Bullet Hell v2 (RFC 0036, phase 1). One scene-level setting,
+`btbh_gpu_window_scene_set_cel_look` with a 192-byte `BTBHGPUSceneCelLook` set per frame, turns the lit scene into a
+toon look: two or three flat bands of light, a hard highlight, hard and tinted shadows, a flat sky light, stepped
+occlusion, a rim light and a grading (vibrance, PBR Neutral's desaturation and shoulder, posterize).
+`btbh_gpu_scene_cel_look_defaults` fills the starting set, `BTBH_GPU_SCENE_BATCH_NO_CEL` (flags bit 7) keeps a batch's
+shading, and `BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS` (prewarm bit 3) makes both sets of pipelines at a load screen.
+The look draws with 32 new compile-time twins (24 scene files, 6 of the post tail, 2 occlusion resolves); a frame
+without it draws with the 170 existing shaders, byte for byte 0.43.0's, and pays nothing. The batch keeps its size. The
+ink outlines are phase 2.
+
+The renderer's checks (the candidate `f85082f92`): on Windows (Vulkan, RTX 3070 Ti) `check.ps1` 102/102 on the feature
+branch and on the release, 202 shaders; all 513 outputs of the 170 existing shaders byte-identical to 0.43.0's build;
+the 1,684 pictures of the identity smokes identical to 0.43.0's; with the look off, NULL, flags 0, on a NO_CEL batch and
+on the excluded surfaces, byte for byte as 0.43.0 drew. The look's cost on the 3070 Ti: off nothing, the starting set
++0.0385 ms per 1080p screen of lit surface (+0.0116 at 960 x 600); as uniform branches in the shared files it had cost
+the look-off frame +0.0177 ms a screen (RFC 0036 decision 19). An independent review (1 bug, 4 risks, 4 doc errors, 4
+nits), its findings fixed before the candidate (RFC 0036 decisions 21 and 22: the tone fields ignored off PBR Neutral,
+posterize and the AO steps from 1/n).
+
+Be The Bullet Hell v2 ran the release's guards (its landing gate passing on `a47cbdc54`, its main `d8295cb79` with
+n217's adoption on the candidate: 2,718 tests, its examples, shader, text and ground checks and UI tour 221/221; the
+look through the new call, NULL while off, prewarmed with bit 3, its own un-celled batches NO_CEL):
+- Windows (Vulkan, RTX 3070 Ti): with the look off, six scenes against its main on 0.43.0, 3 runs each, the stable
+  change 0 px and every world hash equal. The GPU frame (median, 4 interleaved runs): High at 1080p 2.897 ms on 0.43.0,
+  2.896 with the look off, 2.132 with it on (v2 turns its AO and SSR off with the look; the look's lit surface +0.13 ms
+  of the main pass, the fight's overdraw); the Steam Machine's settings 2.194, 2.189 and 1.940 ms; the phone's Low
+  0.662, 0.658 and 0.658 ms. The prewarm at High with an empty driver cache: the look off 9.7 s (77 ms warm), the cel
+  set alone 10.8 s, both sets 17.2 s (87 ms warm), 0.9-3.2 s a twin pipeline; the phone's Low 2.3-2.4 s. No refusal,
+  failed present or prewarm miss with the water flow, the harbour, a capsule pond, 64 drones and helicopters, the soft
+  fades and fire.
+- The Mac (macOS, Metal, M4 Pro), gate C on `f85082f92`: `tools/check.sh` 102/102 in 4 min 06 s (the 2 TAAU smokes
+  skipped, as since 0.41.0; 202 SPIR-V, 193 metallib), the cel smoke under Metal's API validation: the look never set,
+  NULL, flags 0 and GRADE 0 drawing the same frames; the exclusions and NO_CEL (on every batch, in the eight families of
+  scene files and in two views) byte for byte as the look off; AO_STEPS 1 as the occlusion off; a lean frame taking only
+  GRADE; the prewarm with bit 3 making both sets (56, then 0; toggling off, on, off 0 pipelines; bit 4 refused); HDR no
+  pixel lowered; the look off drawing byte for byte what 0.43.0's own Metal shaders draw (built from `v0.43.0`); the
+  Swift suite 317 passed, 0 failed, 1 skipped (as before) in both build systems.
+- The Xiaomi 12X (Adreno 650; v2 `a47cbdc54` on the `v0.44.0` tag): no crash and no late pipeline of the look's (the one
+  a fight makes, an animated see-through batch, is v2's prewarm gap and on 0.43.0 too); the first load's prewarm with
+  the look on made 153 (91 graphics pipelines), the post tail's three twins among them at 13-23 ms each; the prewarm
+  with an empty pipeline cache 2.28 s with the look off, 2.55 s with both sets, 2.57 s with the twins alone (0.43.0 2.53
+  s, the cold runs within about 0.25 s), 156-171 ms warm; the frame at Low 25.1-25.7 ms off and 24.8-25.4 ms on (no
+  cost), at High 63.4 ms off and 47.5 ms on (v2 turns its AO and SSR off with the look); the lean surfaces unbanded, the
+  grading warming the ground and the fire.
+
+CHIMERA, Tyrian3D and v1: no code change; they rebuild and draw 0.43.0's frames pixel for pixel. A batch flags byte with
+bit 7 set, which 0.43.0 refused, is now NO_CEL.
+
+### The cel look, phase 1 (RFC 0036, v2's toon look)
 
 On `feature/0.44.0-cel-look` (from `release/0.43.0` at `831438465` with RFC 0036's merge, `722e7e257`), asked for by Be
 The Bullet Hell v2 (its coordinator, n205's "Cel look" experiment). One scene-level setting, set per frame, turns the
