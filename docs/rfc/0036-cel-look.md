@@ -1,8 +1,10 @@
 # RFC 0036: The cel look, an opt-in toon shading tier
 
-- **Status:** Accepted, 2026-12-09; not built. v2 answered its twelve questions, and its coordinator decided the
-  owner's five for the owner, who leaves technical calls to it ("Decisions"). Phase 1 is planned for 0.44.0, the ink
-  for 0.45.0. Every cost here is an estimate (see "Cost"); none is measured on this design.
+- **Status:** Accepted, 2026-12-09; phase 1 (1a and 1b) built for 0.44.0 on `feature/0.44.0-cel-look`, in compile-time
+  `_cel` twins rather than uniform branches (decision 19, measured: it supersedes decision 14 and the grading's and AO
+  steps' branches), with the build's notes and costs in decision 20. v2 answered its twelve questions, and its
+  coordinator decided the owner's five for the owner, who leaves technical calls to it ("Decisions"). The ink is planned
+  for 0.45.0; its costs here are estimates (see "Cost").
 - **Requested by:** Be The Bullet Hell v2 (its coordinator, 2026-12-09), for a cel-shaded look the game can switch on
   per frame
 - **Affects:**
@@ -32,6 +34,10 @@
   the look toggles per frame for free. The ink outlines are **one new fragment shader** (`production_cel_ink.frag`, 164
   outputs become 165) and **2 small pipelines** (up to 6 with the kaiju's own style), made on a load screen by a
   prewarm bit.
+- **As built (0.44.0, decision 19):** measured, the branches cost the look-off frame more than allowed, so the look
+  lives in 32 compile-time `_cel` twins (of the 24 full scene files, the post tail's six and the two occlusion
+  resolves), which the frame picks; the 170 existing shaders keep 0.43.0's bytes. Turning the shading, the grading or
+  the AO steps on or off switches pipeline sets (`BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS` makes both).
 - **API:** `btbh_gpu_window_scene_set_cel_look(window, const BTBHGPUSceneCelLook *, report)`, the cover's pattern
   (copied at the call, kept until the next call, NULL clears). A 192-byte struct without pointers; `flags` 0 or NULL
   draws today's frame pixel for pixel. A batch opts out with `BTBH_GPU_SCENE_BATCH_NO_CEL` (`flags` bit 7). Defines:
@@ -102,6 +108,11 @@ The branch's risk is the off path: a branch can change how the compiler schedule
 NVIDIA fuse a product into a multiply-add and move pixels by one level (its decisions 29-31; `btbh_unfused_product` and
 `btbh_pass` exist for this). Phase 1 keeps "off is today's frame" by the identity smoke (see "Identity") and the same
 guards where a hash moves.
+
+**As built (0.44.0):** the identity held, but the branches' off path cost the frame time (decision 19's numbers), so
+the shading moved into compile-time twins of the 24 full scene files, and the grading and the AO steps into twins of
+the post tail's six files and the two resolves; the files they twin keep 0.43.0's bytes, and the lean files are
+untouched, as planned.
 
 ### 1. Banded diffuse
 
@@ -310,7 +321,9 @@ BTBHGPUResult btbh_gpu_window_scene_set_cel_look(
 
 /* In the existing enums: */
 BTBH_GPU_SCENE_BATCH_NO_CEL = 1u << 7,         /* BTBHGPUSceneGeometryBatch.flags: keeps today's shading */
-BTBH_GPU_SCENE_PREWARM_CEL_INK = 1u << 3       /* BTBHGPUScenePost.prewarm_flags: makes the ink's pipelines */
+BTBH_GPU_SCENE_PREWARM_CEL_INK = 1u << 4       /* BTBHGPUScenePost.prewarm_flags: makes the ink's pipelines */
+/* As built in phase 1 (decision 19): BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS = 1u << 3, both sets of
+   pipelines (the plain files' and the _cel twins'). */
 ```
 
 - **Why a setter, not Post or Lighting fields:** the history of both is fields in reserved bytes, and neither has the
@@ -321,9 +334,10 @@ BTBH_GPU_SCENE_PREWARM_CEL_INK = 1u << 3       /* BTBHGPUScenePost.prewarm_flags
   Rust, v1's Swift). The cover (`btbh_gpu.h` 5622-5760, `set_cover` at 5747, `BTBH_GPU_SCENE_HAS_COVER` at 5756) and
   the volumes set the pattern: a setter, a struct without pointers, the same scope.
 - **Per frame:** a call copies 192 bytes and checks them; calling it every frame is fine, and in phase 1 a change never
-  touches a pipeline. Phase 2's ink pipelines are made at the first inked frame (a small full-screen shader, a hitch
-  well under a scene pipeline's, which took 78-123 ms on the phone, RFC 0022) or on a load screen with prewarm bit 3,
-  which v2 should use.
+  touches a pipeline (as built, turning the shading, the grading or the AO steps on or off switches pipeline sets:
+  decision 19). Phase 2's ink pipelines are made at the first inked frame (a small full-screen shader, a hitch well
+  under a scene pipeline's, which took 78-123 ms on the phone, RFC 0022) or on a load screen with prewarm bit 4 (bit 3
+  went to phase 1's both sets), which v2 should use.
 - **The batch bit:** `flags` bit 7 is free (the checks at `scene.c` 7913-7921 accept bits 0-6; the enum ends at bit 6,
   `btbh_gpu.h` 1618). The header's note at 1855 says the next batch flag opens `ssao_reserved[0]` as a third flags
   byte, which passes over it (question B). The bit keeps the batch's shading; the ink, a screen-space pass, still
@@ -464,6 +478,9 @@ hashes with the look off against the previous release's on every scene file the 
 desktop, RADV and Metal in the release gate). Where a hash moves, the off path takes `btbh_unfused_product` or
 `btbh_pass` as RFC 0032 did.
 
+**As built (decision 19):** every existing output keeps its bytes (the 24 scene outputs, the six post outputs and the
+two resolves among them), and 32 `_cel` twins carry the look (decision 20).
+
 ## Cost
 
 All estimates. Bases: RFC 0017's 430 GB/s effective on this desktop's RTX 3070 Ti; the distance pass measured
@@ -479,6 +496,11 @@ The ALU (about 100 a pixel) is under 0.01 ms.
 **Phase 1:** the main pass's ALU grows a little on cel pixels (two smoothsteps a light, a rim) and shrinks a little
 (no Disney terms, no GGX, no L2 SH with flat ambient): **0 to +3 %** of the main pass. Off: a scalar test a fragment,
 about 0.
+
+**Measured (0.44.0, decisions 19 and 20):** the look off costs nothing (the frame draws 0.43.0's shaders; as uniform
+branches it cost +0.0177 ms per 1080p screen of lit surface); the starting set costs about +0.04 ms per 1080p screen of
+lit surface on the 3070 Ti (+0.011 at 960 x 600), about 2 % of v2's main pass a screen, inside the estimate; with the
+HBAO the stepped resolve saves about 0.017 ms a frame at 1080p.
 
 ### The Steam Machine (the owner's settings: 1920 x 1080 from a 0.67 render, 1286 x 724, FSR 3)
 
@@ -559,7 +581,7 @@ The phone's deciding number is the register count of the lean files with the ban
    flow and land 1a with 1b.
 2. **Phase 1b, the shading (0.44.0).** Bands, specular, shadows, ambient, rim, NO_CEL, bit 11, slot 3; the identity
    smoke on the 24 scene outputs. On top of 0.43.0's `model.frag`. **About 2.5-3.5 days** (with 1a, 3-5).
-3. **Phase 2, the ink (0.45.0).** The pass, the new file, 2 pipelines, prewarm bit 3, the distance pass forced, the
+3. **Phase 2, the ink (0.45.0).** The pass, the new file, 2 pipelines, prewarm bit 4, the distance pass forced, the
    one-pixel rule, the stability test. **About 4-6 days.** **Phase 2b, the kaiju group:** the stencil draws, 4
    pipelines. **About 1-2 days.**
 4. **Phase 3, the lean phone version (only when the owner asks for it after a desktop play-test, decision 9).** Bands,
@@ -647,3 +669,57 @@ are the owner's questions, decided by v2's coordinator for the owner, who leaves
 17. **D, versions:** nothing in 0.43.0 (the water flow, RFC 0035); phase 1 (1a and 1b) in 0.44.0; the ink and the
     kaiju group (2 and 2b) in 0.45.0.
 18. **E, the tone options:** for PBR Neutral only; refused with Reinhard and ACES.
+19. **The twins (0.44.0, 2026-12-10; supersedes decision 14, and the branches the grading and the AO steps were designed
+    as).** v2's coordinator kept the branches only if the look-off frame stayed within about ±0.005 ms per 1080p screen
+    of lit surface of 0.43.0's, and asked for compile-time twins otherwise, with the 170 existing outputs byte for byte.
+    Measured on this desktop's RTX 3070 Ti with the cel smoke's bench (`BTBH_SMOKE_BENCH=cel`: eight coplanar
+    screen-filling lit layers at LESS_EQUAL under the sun's soft shadow, PBR Neutral, the fastest of ten interleaved
+    turns of 20 frames, the frame's difference over the layers; the build against 0.43.0's compiled shaders in a second
+    window of the same library, and against its own shaders there as the control; pairs of runs interleaved under the
+    machine's perf lock, no `v2-game.exe` before or after): with the shading as uniform branches in the 24 scene files,
+    the look-off frame cost +0.0177 ms per 1080p screen against 0.43.0's shaders (six pairs, +0.0146 to +0.0188; three
+    earlier single runs +0.0096 to +0.0229) where the control read +0.0017 (-0.0094 to +0.0056), and +0.0046 at 960 x
+    600 against -0.0012: over the threshold. With those files twinned, the branches left in the post tail and the
+    resolves read, a frame of one layer, baseline minus control per pair: the post tail alone +0.0024 ms at 1080p (eight
+    pairs, sd 0.0022, seven of them above 0; 960 x 600 +0.0001); with the SSAO's resolve +0.0022 at 960 x 600 (six
+    pairs, sd 0.0008; about +0.008 at 1080p by its pixels, where the SSAO's runs scatter by 0.03); with the HBAO's
+    +0.0054 at 1080p (eight pairs, sd 0.0048), though the same bench reads +0.0062 (sd 0.0058) with every shader
+    0.43.0's, and +0.0006 at 960 x 600. Small, and under the bench's resolution at 1080p with the HBAO, but above 0
+    where it resolves, and the brief asked for the 170 outputs byte for byte with the twins. So the look lives in 32
+    `_cel` twins (`BTBH_CEL 1` over the file each twins): the 24 full scene files' (`production_model.frag`, its
+    `_2d_shadows`, `_unshadowed`, `_rc_` and `_cover_` siblings and the `_fade` forms of all twelve, which are
+    `_cel_fade`; not the `_flow` twins, not the lean files), the post tail's six (`production_post`, `_lut`,
+    `_tilt_shift` and their `_hdr` forms, `_cel` and `_hdr_cel`) and the two occlusion resolves'. A frame whose look has
+    a shading item draws every batch a full file would draw with its twin (bit 11 still picks the cel draws there; the
+    others take the twin's unchanged path, which the smoke holds to the plain file's bytes); one that grades (a grading
+    word not 0) draws its LUT, tilt-shift and output passes with the post twins; one with `AO_STEPS` its resolve with
+    the resolve's twin; every other frame draws with the files they twin, 0.43.0's to the byte. With the 32 twins the
+    513 outputs 0.43.0 compiled are its own to the byte, and the look-off frame measured -0.0004 ms per 1080p screen
+    beyond the control (six pairs, sd 0.0059; 960 x 600 -0.0001): nothing. The toggle is no longer free: turning the
+    shading, the grading or the AO steps on or off moves the frame to the other set of pipelines, which its first frame
+    makes unless a prewarm did; `BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS` (`prewarm_flags` bit 3) makes both, so phase
+    2's ink takes prewarm bit 4.
+20. **Phase 1 as built (0.44.0, 2026-12-10).** As designed, with decision 19's twins and these notes:
+    - **The look on:** the starting set (bands, specular, ambient, AO steps, rim, grade) costs about +0.04 ms per 1080p
+      screen of lit surface over the look off on the 3070 Ti (+0.0433 in twelve runs of the final build, +0.0394 to
+      +0.0463; +0.0374 to +0.0381 in an earlier session; 960 x 600 +0.0106), about 2 % of v2's 1080p main pass
+      (1.85-1.92 ms) a screen, inside the estimate's 0 to +3 %. With the HBAO the stepped resolve discards more pixels,
+      so a one-layer frame is about 0.017 ms faster with the look on at 1080p (eight pairs; 0.009 at 960 x 600).
+    - **Identity:** 609 compiled outputs: 0.43.0's 513 (`release/0.43.0` at `831438465`) byte for byte, and the 32
+      twins' 96. The eleven identity smokes (scene flags, font, target, lift, prewarm, runs, RC tops, world detail, lit
+      particle, SDF terrain, mesh queue) drew their 421 pictures in each of four modes (plain,
+      `BTBH_GPU_SCENE_RUNS=verify`, runs off, views), 1684 in all, pixel for pixel as 0.43.0's library and shaders drew
+      them.
+    - **AO_STEPS is a shading bit:** the scene files step the material's occlusion (the ORM's and the specular
+      occlusion's), so a look with any of BANDS, HARD_SHADOWS, SHADOW_TINT, SPECULAR, AMBIENT, AO_STEPS or RIM sets bit
+      11 and takes the scene twins. A cel draw runs the lit path's tail in the look's terms (`btbh_cel_shade`); an item
+      whose bit is clear takes today's formula there, in that path's order: the same light, not necessarily the same
+      bytes.
+    - **Lean frames:** the shading items are ignored (the lean files are 0.43.0's and a lean frame never takes a scene
+      twin, decision 9); GRADE and AO_STEPS apply, with the post tail's and the resolves' twins.
+    - **The posterize** quantises the display value (the largest channel; the others keep their ratio to it), so the
+      test is "the largest channel at one of n levels", not "n values a channel"; a value from 1 up (an HDR file's
+      blended highlight) stays as it is. With `ao_steps` 1 the frame equals the same look's with the occlusion off, byte
+      for byte, under HBAO and SSAO (decision 12's "not off" is about the passes' cost).
+    - **The flags byte is full:** bit 7 was the last unknown bit; the four smokes that sent it as one (scene flags,
+      scene target, lit particle, prewarm) take it as NO_CEL under `BTBH_GPU_SCENE_HAS_CEL_LOOK`.
