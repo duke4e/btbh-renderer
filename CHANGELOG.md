@@ -45,6 +45,13 @@ look through the new call, NULL while off, prewarmed with bit 3, its own un-cell
   GRADE; the prewarm with bit 3 making both sets (56, then 0; toggling off, on, off 0 pipelines; bit 4 refused); HDR no
   pixel lowered; the look off drawing byte for byte what 0.43.0's own Metal shaders draw (built from `v0.43.0`); the
   Swift suite 317 passed, 0 failed, 1 skipped (as before) in both build systems.
+- The Xiaomi 12X (Adreno 650; v2 `a47cbdc54` on the `v0.44.0` tag): no crash and no late pipeline of the look's (the one
+  a fight makes, an animated see-through batch, is v2's prewarm gap and on 0.43.0 too); the first load's prewarm with
+  the look on made 153 (91 graphics pipelines), the post tail's three twins among them at 13-23 ms each; the prewarm
+  with an empty pipeline cache 2.28 s with the look off, 2.55 s with both sets, 2.57 s with the twins alone (0.43.0 2.53
+  s, the cold runs within about 0.25 s), 156-171 ms warm; the frame at Low 25.1-25.7 ms off and 24.8-25.4 ms on (no
+  cost), at High 63.4 ms off and 47.5 ms on (v2 turns its AO and SSR off with the look); the lean surfaces unbanded, the
+  grading warming the ground and the fire.
 
 CHIMERA, Tyrian3D and v1: no code change; they rebuild and draw 0.43.0's frames pixel for pixel. A batch flags byte with
 bit 7 set, which 0.43.0 refused, is now NO_CEL.
