@@ -6,10 +6,16 @@ mesh node has no name. Everything in one embedded base64 buffer.
 
     python Tests/Fixtures/layered-rig.py Tests/Fixtures/layered-rig.gltf
     python Tests/Fixtures/layered-rig.py --negate-dig Tests/Fixtures/layered-rig-negated-dig.gltf
+    python Tests/Fixtures/layered-rig.py --bent Tests/Fixtures/layered-rig-bent.gltf
 
 --negate-dig writes each of Dig's rotation keys as -q (the same rotation from the other hemisphere), and changes
 nothing else. A Walk and a Dig rotation then have a dot product below 0 where the first file's is above, so their blends
 take the shortest slerp's flip (the first file's never do), and the palettes stay the same.
+
+--bent (the pose node overrides' fixture, since 0.46.0) writes the same rig with three clips: Walk as above, WalkBent,
+Walk with the Spine's and the Chest's channels replaced by constant ones (a translation, a rotation and a scale each,
+one key at time 0), and WalkShin, Walk with ShinL's rotation replaced by a constant one. So Walk with those nodes
+overridden by the constants poses as WalkBent or WalkShin does.
 
 Tests/btbh_gpu_animation_layers_test.c names the nodes, parents and joints this writes."""
 
@@ -79,7 +85,7 @@ class Buffer:
         return self.add("f", values, 5126, kind, count, minmax, target)
 
 
-def main(path, negate_dig=False):
+def main(path, negate_dig=False, bent=False):
     buffer = Buffer()
     # The mesh: a triangle at each joint's rest position, bound to that joint alone.
     positions, joints, weights = [], [], []
@@ -101,13 +107,13 @@ def main(path, negate_dig=False):
         inverse_binds += [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -x, -y, -z, 1]
     inverse_bind_accessor = buffer.floats(inverse_binds, "MAT4", len(JOINT_NODES))
 
-    def clip(name, clip_index, times, rotated, translated, scaled):
+    def clip(name, clip_index, times, rotated, translated, scaled, constants=()):
         input_accessor = buffer.floats(times, "SCALAR", len(times), ([times[0]], [times[-1]]))
         samplers, channels = [], []
 
-        def channel(node, path, values, kind):
-            output = buffer.floats(values, kind, len(times))
-            samplers.append({"input": input_accessor, "interpolation": "LINEAR", "output": output})
+        def channel(node, path, values, kind, source=input_accessor, count=len(times)):
+            output = buffer.floats(values, kind, count)
+            samplers.append({"input": source, "interpolation": "LINEAR", "output": output})
             channels.append({"sampler": len(samplers) - 1, "target": {"node": node, "path": path}})
 
         for node in rotated:
@@ -122,10 +128,26 @@ def main(path, negate_dig=False):
             channel(node, "translation", [c for key in keys for c in key], "VEC3")
         for node, keys in scaled:
             channel(node, "scale", [c for key in keys for c in key], "VEC3")
+        if constants:
+            one_key = buffer.floats([0.0], "SCALAR", 1, ([0.0], [0.0]))
+            for node, path, value in constants:
+                channel(node, path, list(value), "VEC4" if path == "rotation" else "VEC3", one_key, 1)
         return {"name": name, "samplers": samplers, "channels": channels}
 
     every = list(range(len(NODES)))
-    animations = [
+    walk_translated = [(0, [(0, 0, 0), (0, 0, 0.5), (0, 0, 1.0)]), (1, [(0, 1, 0), (0, 1.05, 0.02), (0, 1, 0)])]
+    if bent:
+        spine, chest, shin = 6, 7, 3
+        animations = [
+            clip("Walk", 0, [0.0, 0.5, 1.0], every, walk_translated, []),
+            clip("WalkBent", 0, [0.0, 0.5, 1.0], [n for n in every if n not in (spine, chest)], walk_translated, [],
+                 [(spine, "translation", (0.04, 0.23, -0.02)), (spine, "rotation", quaternion((1, 0, 1), 38)),
+                  (spine, "scale", (1.1, 0.95, 1.0)), (chest, "translation", (0.01, 0.31, 0.02)),
+                  (chest, "rotation", quaternion((0, 1, 1), -52)), (chest, "scale", (0.9, 1.05, 1.1))]),
+            clip("WalkShin", 0, [0.0, 0.5, 1.0], [n for n in every if n != shin], walk_translated, [],
+                 [(shin, "rotation", quaternion((1, 2, 3), 61))]),
+        ]
+    animations = animations if bent else [
         clip("Walk", 0, [0.0, 0.5, 1.0], every,
              [(0, [(0, 0, 0), (0, 0, 0.5), (0, 0, 1.0)]), (1, [(0, 1, 0), (0, 1.05, 0.02), (0, 1, 0)])], []),
         clip("Dig", 1, [0.0, 0.4, 1.2], every,
@@ -172,5 +194,7 @@ def main(path, negate_dig=False):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--negate-dig"]:
         main(sys.argv[2], negate_dig=True)
+    elif sys.argv[1:2] == ["--bent"]:
+        main(sys.argv[2], bent=True)
     else:
         main(sys.argv[1])

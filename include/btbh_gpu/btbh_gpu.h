@@ -7167,6 +7167,42 @@ uint32_t btbh_gpu_window_animation_pose_kept_palette(
 );
 /* Defined when btbh_gpu_window_animation_pose_kept_palette exists (since 0.42.0). */
 #define BTBH_GPU_HAS_ANIMATION_POSE_KEPT_PALETTE 1
+/* Host-set local transforms on a pose's nodes (since 0.46.0, for Be The Bullet Hell v2's procedural bodies: a
+ * spring-chain spine bent from code where no clip fits).
+ * - After the pose's samples are blended into local transforms (btbh_gpu_animation_pose_set_samples, or
+ *   _set_layered_samples and its masks), each listed node's translation, rotation and scale are replaced by the
+ *   host's; then the world matrices and the palettes compose as usual, so the node's children follow it.
+ * - node_indices: node_count library node indices (btbh_gpu_animation_library_node_count), each at most once, in any
+ *   order. In the same order: translations 3 floats a node; rotations 4 (x, y, z, w), each normalised as a clip's
+ *   sampled key is, so a rotation that a clip's channel holds gives that channel's bits; scales 3. A NULL array keeps
+ *   that part from the blend at every listed node; at least one must be given.
+ * - An overridden node with a matrix (glTF's `matrix`) is posed from its parts: the parts not given are the blend's
+ *   (the identity's where no sample animates it), not its matrix's.
+ * - The pose copies them. They stay until the next call, which replaces them all; set_samples, set_layered_samples and
+ *   set_mask leave them. node_count 0, or NULL node_indices, clears them (the arrays unread).
+ * - Returns 1, or 0 and leaves the overrides as they were: a NULL pose, node_count above the library's node count, a
+ *   node index past the count or the same node twice, every array NULL with nodes listed, a float that isn't finite, a
+ *   rotation whose squared length is below 1e-12.
+ * - Every read of the pose takes them: the scenes' palettes, btbh_gpu_window_animation_pose_kept_palette,
+ *   btbh_gpu_animation_pose_sample_skin, _node_world_matrix, _world_matrices and _sample_local_transforms (which
+ *   returns the overridden values). Those still refuse a pose without samples: set its samples too.
+ * - Kept palettes: a pose with overrides is kept under its own key, never its library's at a clip and time (one
+ *   sample included). A call that changes the overrides' bits (their nodes, order, parts or values after the
+ *   normalisation) gives the pose a new key, as set_samples does; the same bits keep it. Cleared, a pose of one sample
+ *   shares its library's key again.
+ * - Motion vectors (FSR 3): a scene keeps the palette it drew a pose with last frame, as for any other change of the
+ *   pose, so a bent body moves.
+ * - CPU only: when a palette is sampled, a copy of the given parts at each listed node. Threads: as set_samples. */
+uint8_t btbh_gpu_animation_pose_set_node_overrides(
+    BTBHGPUAnimationPose *pose,
+    const uint32_t *node_indices,
+    const float *translations,
+    const float *rotations,
+    const float *scales,
+    uint32_t node_count
+);
+/* Defined when btbh_gpu_animation_pose_set_node_overrides exists (since 0.46.0). */
+#define BTBH_GPU_HAS_ANIMATION_POSE_NODE_OVERRIDES 1
 void btbh_gpu_animation_pose_destroy(
     BTBHGPUAnimationPose *pose
 );

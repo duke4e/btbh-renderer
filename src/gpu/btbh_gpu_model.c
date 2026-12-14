@@ -293,6 +293,14 @@ struct BTBHGPUAnimationPose {
     /* Since 0.30.0: the masks by id (btbh_gpu_animation_pose_set_mask), the library's node count of weights each,
        NULL when unset; masks[0] is never set (mask 0 is every node at 1). */
     float *masks[BTBH_GPU_ANIMATION_POSE_MASK_CAPACITY];
+    /* Since 0.46.0: the host's local transforms (btbh_gpu_animation_pose_set_node_overrides): override_count nodes
+       by library node index, in the call's order; each node's 10 floats in override_values (translation, rotation
+       x, y, z, w normalised, scale); the parts override_parts names (BTBH_GPU_ANIMATION_OVERRIDE_* bits) taken over
+       the blend's, the rest the blend's. NULL and 0 without overrides. */
+    uint32_t *override_nodes;
+    float *override_values;
+    uint32_t override_count;
+    uint8_t override_parts;
 };
 
 static void btbh_gpu_model_error(
@@ -6829,14 +6837,50 @@ static bool btbh_gpu_animation_build_target(
    weight, one sample's translation, rotation and scale, and the local and world matrices. */
 #define BTBH_GPU_ANIMATION_SCRATCH_FLOATS_PER_NODE (3u + 4u + 3u + 1u + 3u + 4u + 3u + 16u + 16u)
 
+/* The parts a pose's overrides take (BTBHGPUAnimationPose.override_parts). */
+#define BTBH_GPU_ANIMATION_OVERRIDE_TRANSLATION 1u
+#define BTBH_GPU_ANIMATION_OVERRIDE_ROTATION 2u
+#define BTBH_GPU_ANIMATION_OVERRIDE_SCALE 4u
+
+/* Since 0.46.0: the pose's host-set local transforms (btbh_gpu_animation_pose_set_node_overrides) over the blended
+   ones: each listed node's parts copied in, and the node marked animated, so a node with a matrix is posed from its
+   parts as well. A NULL pose, or one without overrides, changes nothing. */
+static void btbh_gpu_animation_pose_apply_overrides(
+    const BTBHGPUAnimationPose *pose,
+    float *translations,
+    float *rotations,
+    float *scales,
+    uint8_t *animated_nodes
+) {
+    if (pose == NULL || pose->override_count == 0u) {
+        return;
+    }
+    for (uint32_t index = 0u; index < pose->override_count; index += 1u) {
+        const size_t node = pose->override_nodes[index];
+        const float *values = &pose->override_values[(size_t)index * 10u];
+        if ((pose->override_parts & BTBH_GPU_ANIMATION_OVERRIDE_TRANSLATION) != 0u) {
+            (void)memcpy(&translations[node * 3u], values, 3u * sizeof(float));
+        }
+        if ((pose->override_parts & BTBH_GPU_ANIMATION_OVERRIDE_ROTATION) != 0u) {
+            (void)memcpy(&rotations[node * 4u], values + 3u, 4u * sizeof(float));
+        }
+        if ((pose->override_parts & BTBH_GPU_ANIMATION_OVERRIDE_SCALE) != 0u) {
+            (void)memcpy(&scales[node * 3u], values + 7u, 3u * sizeof(float));
+        }
+        animated_nodes[node] = 1u;
+    }
+}
+
 /* The samples' blend (each by its weight over theirs: translations and scales summed, the rotation by the running
-   shortest slerp) built into the target: a skin's palette, or since 0.31.0 a node's world matrix. */
+   shortest slerp) built into the target: a skin's palette, or since 0.31.0 a node's world matrix. Since 0.46.0 with
+   the pose's overrides over the blend (pose NULL: a library's sample, none). */
 static bool btbh_gpu_animation_library_sample_blended(
     const BTBHGPUAnimationLibrary *library,
     const uint32_t *animation_indices,
     const float *animation_times,
     const float *animation_weights,
     uint32_t sample_count,
+    const BTBHGPUAnimationPose *pose,
     const BTBHGPUAnimationTarget *target
 ) {
     if (
@@ -6954,6 +6998,7 @@ static bool btbh_gpu_animation_library_sample_blended(
         }
     }
     if (valid) {
+        btbh_gpu_animation_pose_apply_overrides(pose, translations, rotations, scales, animated_nodes);
         valid = btbh_gpu_animation_build_target(
             library,
             target,
@@ -6987,6 +7032,7 @@ bool btbh_gpu_animation_library_sample_skin(
         &time,
         &weight,
         1u,
+        NULL,
         &target
     );
 }
@@ -7070,6 +7116,7 @@ static bool btbh_gpu_animation_library_sample_target(
         &time,
         &weight,
         1u,
+        NULL,
         target
     );
 }
@@ -7421,6 +7468,13 @@ static bool btbh_gpu_animation_pose_sample_layered(
         &scratch
     );
     if (valid) {
+        btbh_gpu_animation_pose_apply_overrides(
+            pose,
+            scratch.translations,
+            scratch.rotations,
+            scratch.scales,
+            scratch.animated_nodes
+        );
         valid = btbh_gpu_animation_build_target(
             library,
             target,
@@ -7474,6 +7528,13 @@ uint8_t btbh_gpu_animation_pose_sample_local_transforms(
         &scratch
     );
     if (valid) {
+        btbh_gpu_animation_pose_apply_overrides(
+            pose,
+            scratch.translations,
+            scratch.rotations,
+            scratch.scales,
+            scratch.animated_nodes
+        );
         (void)memcpy(translations, scratch.translations, (size_t)node_count * 3u * sizeof(float));
         (void)memcpy(rotations, scratch.rotations, (size_t)node_count * 4u * sizeof(float));
         (void)memcpy(scales, scratch.scales, (size_t)node_count * 3u * sizeof(float));
@@ -7677,6 +7738,106 @@ uint8_t btbh_gpu_animation_pose_set_layered_samples(
     return 1u;
 }
 
+/* Since 0.46.0 (btbh_gpu.h): the host's local transforms on the pose's nodes, kept until the next call. */
+uint8_t btbh_gpu_animation_pose_set_node_overrides(
+    BTBHGPUAnimationPose *pose,
+    const uint32_t *node_indices,
+    const float *translations,
+    const float *rotations,
+    const float *scales,
+    uint32_t node_count
+) {
+    if (pose == NULL || pose->library == NULL || pose->library->data == NULL) {
+        return 0u;
+    }
+    if (node_indices == NULL || node_count == 0u) {
+        /* Cleared: the palettes kept under the serial were sampled with the overrides. */
+        if (pose->override_count != 0u) {
+            pose->serial = btbh_gpu_animation_next_serial();
+        }
+        free(pose->override_values);
+        free(pose->override_nodes);
+        pose->override_values = NULL;
+        pose->override_nodes = NULL;
+        pose->override_count = 0u;
+        pose->override_parts = 0u;
+        return 1u;
+    }
+    const size_t library_nodes = pose->library->data->nodes_count;
+    if ((size_t)node_count > library_nodes || (translations == NULL && rotations == NULL && scales == NULL)) {
+        return 0u;
+    }
+    const uint8_t parts = (uint8_t)(
+        (translations != NULL ? BTBH_GPU_ANIMATION_OVERRIDE_TRANSLATION : 0u) |
+        (rotations != NULL ? BTBH_GPU_ANIMATION_OVERRIDE_ROTATION : 0u) |
+        (scales != NULL ? BTBH_GPU_ANIMATION_OVERRIDE_SCALE : 0u));
+    uint32_t *nodes = malloc((size_t)node_count * sizeof(*nodes));
+    float *values = malloc((size_t)node_count * 10u * sizeof(*values));
+    uint8_t *seen = calloc(library_nodes, sizeof(*seen));
+    bool valid = nodes != NULL && values != NULL && seen != NULL;
+    for (uint32_t index = 0u; valid && index < node_count; index += 1u) {
+        const uint32_t node = node_indices[index];
+        if ((size_t)node >= library_nodes || seen[node] != 0u) {
+            valid = false;
+            break;
+        }
+        seen[node] = 1u;
+        nodes[index] = node;
+        float *value = &values[(size_t)index * 10u];
+        /* The parts not taken hold 0 (never read), so two calls with the same parts compare by their bits. */
+        for (uint32_t component = 0u; component < 10u; component += 1u) {
+            value[component] = 0.0f;
+        }
+        for (uint32_t component = 0u; translations != NULL && component < 3u; component += 1u) {
+            value[component] = translations[(size_t)index * 3u + component];
+        }
+        for (uint32_t component = 0u; rotations != NULL && component < 4u; component += 1u) {
+            value[3u + component] = rotations[(size_t)index * 4u + component];
+        }
+        for (uint32_t component = 0u; scales != NULL && component < 3u; component += 1u) {
+            value[7u + component] = scales[(size_t)index * 3u + component];
+        }
+        for (uint32_t component = 0u; component < 10u; component += 1u) {
+            if (!isfinite(value[component])) {
+                valid = false;
+            }
+        }
+        if (valid && rotations != NULL) {
+            float *rotation = value + 3u;
+            const float length_squared = rotation[0] * rotation[0] + rotation[1] * rotation[1] +
+                rotation[2] * rotation[2] + rotation[3] * rotation[3];
+            /* (A length of ~0 has no direction: refused, not the identity the clips' sampling falls back to.) */
+            if (!isfinite(length_squared) || length_squared < 1e-12f) {
+                valid = false;
+            } else {
+                /* As a clip's sampled key: so a rotation a channel holds overrides to the channel's bits. */
+                btbh_gpu_animation_normalize_quaternion(rotation);
+            }
+        }
+    }
+    free(seen);
+    if (!valid) {
+        free(values);
+        free(nodes);
+        return 0u;
+    }
+    const bool unchanged =
+        pose->override_count == node_count &&
+        pose->override_parts == parts &&
+        memcmp(pose->override_nodes, nodes, (size_t)node_count * sizeof(*nodes)) == 0 &&
+        memcmp(pose->override_values, values, (size_t)node_count * 10u * sizeof(*values)) == 0;
+    if (!unchanged) {
+        pose->serial = btbh_gpu_animation_next_serial();
+    }
+    free(pose->override_values);
+    free(pose->override_nodes);
+    pose->override_nodes = nodes;
+    pose->override_values = values;
+    pose->override_count = node_count;
+    pose->override_parts = parts;
+    return 1u;
+}
+
 /* The pose built into the target, as a scene samples it: a palette, or (since 0.31.0) a node's world matrix. */
 static bool btbh_gpu_animation_pose_sample_target(
     const BTBHGPUAnimationPose *pose,
@@ -7696,6 +7857,7 @@ static bool btbh_gpu_animation_pose_sample_target(
         pose->animation_times,
         pose->animation_weights,
         pose->sample_count,
+        pose,
         target
     );
 }
@@ -7770,6 +7932,8 @@ void btbh_gpu_animation_pose_destroy(
     for (uint32_t mask_id = 0u; mask_id < BTBH_GPU_ANIMATION_POSE_MASK_CAPACITY; mask_id += 1u) {
         free(pose->masks[mask_id]);
     }
+    free(pose->override_values);
+    free(pose->override_nodes);
     free(pose->mask_ids);
     free(pose->animation_weights);
     free(pose->animation_times);
@@ -7870,8 +8034,9 @@ bool btbh_gpu_bone_palette_key(
         if (pose->library == NULL || pose->sample_count == 0u) {
             return false;
         }
-        if (pose->sample_count == 1u) {
-            /* One sample's weight over itself is 1: the palette is the library's at that clip and time. */
+        if (pose->sample_count == 1u && pose->override_count == 0u) {
+            /* One sample's weight over itself is 1: the palette is the library's at that clip and time. (Since
+               0.46.0 a pose with overrides is kept under its own serial, whatever its samples.) */
             key->serial = pose->library->serial;
             key->animation_index = pose->animation_indices[0];
             key->time_bits = btbh_gpu_animation_float_bits(pose->animation_times[0]);

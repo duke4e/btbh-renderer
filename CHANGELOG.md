@@ -6,6 +6,32 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- **Host-set bone transforms on a pose** (`btbh_gpu_animation_pose_set_node_overrides`,
+  `BTBH_GPU_HAS_ANIMATION_POSE_NODE_OVERRIDES`), for Be The Bullet Hell v2's Worm: a spring-chain body bent from code,
+  where no clip fits. After a pose's samples are blended (`set_samples`, or `set_layered_samples` and its masks), each
+  listed node's translation, rotation and scale are replaced by the host's. Then the world matrices and palettes are
+  built as usual, so the node's children follow it.
+  - A NULL array keeps that part from the blend, for every listed node. Rotations are normalised the way a clip's
+    sampled key is. So a rotation that a clip's channel holds gives that channel's bits.
+  - The pose copies the overrides, and they stay until the next call. `set_samples`, `set_layered_samples` and
+    `set_mask` leave them. A call with no nodes clears them.
+  - Refused (0, the overrides as they were): a NULL pose; more nodes than the library has; a node index past the count
+    or the same node twice; every array NULL; a float that isn't finite; a rotation with a squared length below 1e-12.
+  - Every read of the pose takes them: the scenes' palettes, `btbh_gpu_window_animation_pose_kept_palette`,
+    `pose_sample_skin`, `pose_node_world_matrix`, `pose_world_matrices` and `pose_sample_local_transforms`.
+  - A pose with overrides keeps its palettes under its own serial, never its library's clip-and-time key, even with
+    one sample. A call that changes the overrides' bits moves the serial; the same bits keep it. Once cleared, a pose of
+    one sample shares its library's key again.
+  - FSR 3's motion vectors follow the bent body: the scene keeps each pose's last palette, as for any other change.
+  - An overridden node with a glTF `matrix` is posed from its parts. The parts not given are the blend's, not the
+    matrix's.
+  - CPU only. Poses without overrides sample, key and draw as in 0.45.1, to the bit.
+  - `btbh_gpu_animation_layers_test` checks it on a new fixture, `Tests/Fixtures/layered-rig-bent.gltf`
+    (`layered-rig.py --bent`). One sample with a node's overrides gives the same palettes, world matrices and local
+    transforms as the clip whose channels hold those values, to the bit. That covers every part of two nodes, and a
+    rotation alone. The test also checks the key, the refusals, clearing back to the plain pose's palette and key,
+    overrides over a layered blend, and a matrix node.
+
 ## [0.45.1] — 2026-12-10
 
 0.45.1: the fix for Be The Bullet Hell v2's Worm crash on the Xiaomi 12X: a spot map with no caster draws no pass; and

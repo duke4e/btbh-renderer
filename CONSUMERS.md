@@ -673,6 +673,25 @@ v2: bindgen picks up the new enum value; nothing else changes. A host that match
 MISSING. v2 may still stop asking for a spot shadow without a caster, though the renderer no longer needs that.
 CHIMERA, Tyrian3D and v1 need only a rebuild and draw 0.45.0's frames pixel for pixel.
 
+Next (0.46.0, not released; branch `feature/0.46.0-pose-node-overrides`; no shader or struct change): host-set bone
+transforms on a pose, for v2's Worm. Its procedural spring-chain body is bent from code, because the bought Slimy Worms
+clips don't fit. `btbh_gpu_animation_pose_set_node_overrides(pose, node_indices, translations, rotations, scales,
+node_count)` replaces each listed node's local translation, rotation and scale after the pose's samples are blended
+(`BTBH_GPU_HAS_ANIMATION_POSE_NODE_OVERRIDES`).
+- **Arrays.** 3, 4 and 3 floats a node, in node_indices' order. A NULL array keeps that part from the blend. Rotations
+  are x, y, z, w and normalised by the renderer.
+- **Lifetime.** The overrides stay until the next call; node_count 0 clears them. `set_samples`, `set_layered_samples`
+  and `set_mask` leave them.
+- **Reads.** Every read of the pose takes them: the scene's palette, the kept palette, `pose_sample_skin`, the world
+  matrix queries and `pose_sample_local_transforms`.
+- **Keys.** A pose with overrides is kept under its own serial, even with one sample, and only a change of their bits
+  moves it.
+
+v2: call it once a frame on the own body's pose (`Gpu::own_pose`), right after that frame's `set_samples` (v2-platform
+`scene_batches`). For one body that is about 12 nodes and 10 floats each; the 6 jaw bones stay on clips. The height fade
+reads the palettes, so it follows the bent body, and so do FSR 3's motion vectors. bindgen picks up the call and the
+macro. CHIMERA, Tyrian3D and v1 need only a rebuild and draw 0.45.1's frames pixel for pixel.
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025 phase 2, draft),

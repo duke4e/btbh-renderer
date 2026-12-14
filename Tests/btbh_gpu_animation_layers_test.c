@@ -20,6 +20,11 @@
  * - Refusals: each leaves the pose's samples or mask as they were. The serial: it moves when the samples (their ids
  *   included) or a named mask's bits change, and only then.
  * - The skeleton queries against cgltf's own reading of each fixture.
+ * - Node overrides (since 0.46.0, Tests/Fixtures/layered-rig-bent.gltf): one sample with constants as a node's
+ *   overrides gives the palettes, world matrices and local transforms of the clip whose channels hold them, to the bit
+ *   (every part of two nodes, a rotation alone); the key (one sample's library key, its own serial with overrides, the
+ *   same bits keeping it, samples and masks leaving the overrides), the refusals, clearing back to the plain pose's
+ *   palette and key, overrides over a layered blend, and a matrix node posed from its parts.
  * Prints the time per layered and per plain blend (a record, not a gate). */
 #undef NDEBUG
 
@@ -1373,6 +1378,338 @@ static void time_blends(const BTBHGPUAnimationLibrary *library) {
     btbh_gpu_animation_pose_destroy(plain);
 }
 
+/* ------------------------------------------------------------------ node overrides (since 0.46.0) */
+
+/* layered-rig-bent.gltf's clips: Walk, Walk with the Spine's and the Chest's channels constant, Walk with ShinL's
+   rotation constant (layered-rig.py --bent). */
+enum { BENT_WALK = 0, BENT_SPINE_CHEST = 1, BENT_SHIN = 2 };
+
+/* The one key of the clip's channel on the node's path, as the file holds it (not normalised): `count` floats. */
+static void bent_key(
+    const cgltf_data *data,
+    const char *clip,
+    uint32_t node,
+    cgltf_animation_path_type path,
+    float *out,
+    cgltf_size count
+) {
+    for (cgltf_size index = 0u; index < data->animations_count; index += 1u) {
+        const cgltf_animation *animation = &data->animations[index];
+        if (animation->name == NULL || strcmp(animation->name, clip) != 0) {
+            continue;
+        }
+        for (cgltf_size channel = 0u; channel < animation->channels_count; channel += 1u) {
+            const cgltf_animation_channel *at = &animation->channels[channel];
+            if (at->target_node == &data->nodes[node] && at->target_path == path) {
+                CHECK(at->sampler->output->count == 1u);
+                CHECK(cgltf_accessor_read_float(at->sampler->output, 0u, out, count));
+                return;
+            }
+        }
+    }
+    CHECK(false);
+}
+
+/* The pose's palette, world matrices and local transforms against the reference's, to the bit. */
+static void expect_same_pose(const BTBHGPUAnimationPose *pose, const BTBHGPUAnimationPose *reference) {
+    float expected[11u * 16u];
+    float actual[11u * 16u];
+    CHECK(pose_palette(reference, 0u, expected, 11u));
+    CHECK(pose_palette(pose, 0u, actual, 11u));
+    CHECK(same_bits(expected, actual, 11u * 16u));
+    float expected_world[RIG_NODE_COUNT * 16u];
+    float actual_world[RIG_NODE_COUNT * 16u];
+    CHECK(btbh_gpu_animation_pose_world_matrices(reference, expected_world, RIG_NODE_COUNT) == 1u);
+    CHECK(btbh_gpu_animation_pose_world_matrices(pose, actual_world, RIG_NODE_COUNT) == 1u);
+    CHECK(same_bits(expected_world, actual_world, RIG_NODE_COUNT * 16u));
+    float one_world[16];
+    CHECK(btbh_gpu_animation_pose_node_world_matrix(pose, RIG_HEAD, one_world) == 1u);
+    CHECK(same_bits(&expected_world[RIG_HEAD * 16u], one_world, 16u));
+    Locals expected_locals;
+    Locals actual_locals;
+    pose_locals(reference, &expected_locals);
+    pose_locals(pose, &actual_locals);
+    for (uint32_t node = 0u; node < RIG_NODE_COUNT; node += 1u) {
+        CHECK(same_locals_at(&expected_locals, &actual_locals, node));
+    }
+}
+
+static bool same_key(const BTBHGPUBonePaletteKey *left, const BTBHGPUBonePaletteKey *right) {
+    return left->serial == right->serial && left->animation_index == right->animation_index &&
+        left->time_bits == right->time_bits && left->skin_index == right->skin_index &&
+        left->joint_count == right->joint_count;
+}
+
+static BTBHGPUBonePaletteKey palette_key(const BTBHGPUAnimationPose *pose) {
+    BTBHGPUBonePaletteKey key;
+    CHECK(btbh_gpu_bone_palette_key(NULL, pose, 0u, 0.0f, 0u, 11u, &key));
+    return key;
+}
+
+/* An overridden node with a matrix (animation-samplers.gltf's arm, which the linear clip doesn't animate) is posed from
+   its parts: its translation over its parent, its matrix's rotation gone. */
+static void test_override_matrix_node(void) {
+    enum { SPINE = 1, ARM = 3, CLIP_LINEAR = 0 };
+    char *path = fixture_path("animation-samplers.gltf");
+    BTBHGPUAnimationLibrary *library = load_library(path, NULL);
+    const uint32_t node_count = btbh_gpu_animation_library_node_count(library);
+    CHECK(node_count == 7u);
+    const uint32_t clip = CLIP_LINEAR;
+    const float time = 0.3f;
+    const float one = 1.0f;
+    BTBHGPUAnimationPose *pose = plain_pose(library, &clip, &time, &one, 1u);
+    float plain[7u * 16u];
+    float bent[7u * 16u];
+    CHECK(btbh_gpu_animation_pose_world_matrices(pose, plain, node_count) == 1u);
+    const uint32_t arm = ARM;
+    const float translation[3] = {0.1f, 0.2f, 0.3f};
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(pose, &arm, translation, NULL, NULL, 1u) == 1u);
+    CHECK(btbh_gpu_animation_pose_world_matrices(pose, bent, node_count) == 1u);
+    /* Its parent's world matrix times a translation. */
+    const float *parent = &plain[SPINE * 16u];
+    float expected[16];
+    (void)memcpy(expected, parent, sizeof(expected));
+    for (uint32_t row = 0u; row < 4u; row += 1u) {
+        expected[12u + row] = parent[row] * translation[0] + parent[4u + row] * translation[1] +
+            parent[8u + row] * translation[2] + parent[12u + row];
+    }
+    CHECK(max_difference(expected, &bent[ARM * 16u], 16u) < 1e-5f);
+    CHECK(max_difference(&plain[ARM * 16u], &bent[ARM * 16u], 16u) > 0.01f);
+    for (uint32_t node = 0u; node < node_count; node += 1u) {
+        if (node != ARM) {
+            CHECK(same_bits(&plain[node * 16u], &bent[node * 16u], 16u));
+        }
+    }
+    btbh_gpu_animation_pose_destroy(pose);
+    btbh_gpu_animation_library_destroy(library);
+    free(path);
+}
+
+static void test_node_overrides(void) {
+#if !defined(BTBH_GPU_HAS_ANIMATION_POSE_NODE_OVERRIDES) || BTBH_GPU_HAS_ANIMATION_POSE_NODE_OVERRIDES != 1
+#error "BTBH_GPU_HAS_ANIMATION_POSE_NODE_OVERRIDES"
+#endif
+    char *path = fixture_path("layered-rig-bent.gltf");
+    uint32_t clip_count = 0u;
+    BTBHGPUAnimationLibrary *library = load_library(path, &clip_count);
+    CHECK(clip_count == 3u);
+    CHECK(btbh_gpu_animation_library_node_count(library) == RIG_NODE_COUNT);
+    CHECK(btbh_gpu_animation_library_skin_joint_count(library, 0u) == 11u);
+    cgltf_data *data = parse_reference(path);
+    const uint32_t bent_nodes[2] = {RIG_SPINE, RIG_CHEST};
+    float bent_translations[6];
+    float bent_rotations[8];
+    float bent_scales[6];
+    for (uint32_t index = 0u; index < 2u; index += 1u) {
+        bent_key(data, "WalkBent", bent_nodes[index], cgltf_animation_path_type_translation,
+            &bent_translations[index * 3u], 3u);
+        bent_key(data, "WalkBent", bent_nodes[index], cgltf_animation_path_type_rotation,
+            &bent_rotations[index * 4u], 4u);
+        bent_key(data, "WalkBent", bent_nodes[index], cgltf_animation_path_type_scale, &bent_scales[index * 3u], 3u);
+    }
+    const uint32_t shin_node = RIG_SHIN_L;
+    float shin_rotation[4];
+    bent_key(data, "WalkShin", RIG_SHIN_L, cgltf_animation_path_type_rotation, shin_rotation, 4u);
+    const uint32_t walk = BENT_WALK;
+    const uint32_t bent = BENT_SPINE_CHEST;
+    const uint32_t shin = BENT_SHIN;
+    const float one = 1.0f;
+
+    /* One sample with the constants as overrides poses as the clip whose channels hold them, to the bit: every part
+       of two nodes, and a rotation alone (the other parts the blend's). Before, between and after the keys. */
+    static const float times[] = {0.0f, 0.3f, 0.5f, 0.77f, 1.0f, 1.4f};
+    uint32_t compared = 0u;
+    for (uint32_t index = 0u; index < sizeof(times) / sizeof(times[0]); index += 1u) {
+        BTBHGPUAnimationPose *pose = plain_pose(library, &walk, &times[index], &one, 1u);
+        BTBHGPUAnimationPose *bent_reference = plain_pose(library, &bent, &times[index], &one, 1u);
+        BTBHGPUAnimationPose *shin_reference = plain_pose(library, &shin, &times[index], &one, 1u);
+        CHECK(btbh_gpu_animation_pose_set_node_overrides(
+            pose, bent_nodes, bent_translations, bent_rotations, bent_scales, 2u) == 1u);
+        expect_same_pose(pose, bent_reference);
+        CHECK(btbh_gpu_animation_pose_set_node_overrides(pose, &shin_node, NULL, shin_rotation, NULL, 1u) == 1u);
+        expect_same_pose(pose, shin_reference);
+        compared += 2u;
+        btbh_gpu_animation_pose_destroy(shin_reference);
+        btbh_gpu_animation_pose_destroy(bent_reference);
+        btbh_gpu_animation_pose_destroy(pose);
+    }
+
+    /* The key: one sample shares its library's key; with overrides its own serial; the same bits keep it; samples,
+       masks and other overrides as below; cleared, the plain pose's palette and key again. */
+    const float early = 0.3f;
+    const float later = 0.6f;
+    BTBHGPUAnimationPose *plain_early = plain_pose(library, &walk, &early, &one, 1u);
+    BTBHGPUAnimationPose *plain_later = plain_pose(library, &walk, &later, &one, 1u);
+    BTBHGPUAnimationPose *bent_early = plain_pose(library, &bent, &early, &one, 1u);
+    BTBHGPUAnimationPose *bent_later = plain_pose(library, &bent, &later, &one, 1u);
+    BTBHGPUAnimationPose *pose = plain_pose(library, &walk, &early, &one, 1u);
+    const BTBHGPUBonePaletteKey plain_key = palette_key(plain_early);
+    BTBHGPUBonePaletteKey key = palette_key(pose);
+    CHECK(same_key(&plain_key, &key));
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(
+        pose, bent_nodes, bent_translations, bent_rotations, bent_scales, 2u) == 1u);
+    key = palette_key(pose);
+    CHECK(key.serial != plain_key.serial && key.animation_index == UINT32_MAX);
+    uint64_t serial = key.serial;
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(
+        pose, bent_nodes, bent_translations, bent_rotations, bent_scales, 2u) == 1u);
+    CHECK(pose_serial(pose) == serial);
+    /* The same samples again: the same key, the overrides kept. */
+    CHECK(btbh_gpu_animation_pose_set_samples(pose, &walk, &early, &one, 1u) == 1u);
+    CHECK(pose_serial(pose) == serial);
+    expect_same_pose(pose, bent_early);
+    /* Other samples: a new key, the overrides kept. */
+    CHECK(btbh_gpu_animation_pose_set_samples(pose, &walk, &later, &one, 1u) == 1u);
+    CHECK(pose_serial(pose) != serial);
+    serial = pose_serial(pose);
+    expect_same_pose(pose, bent_later);
+    /* A mask: the overrides kept (and a mask the samples don't name keeps the key). */
+    float half[RIG_NODE_COUNT];
+    for (uint32_t node = 0u; node < RIG_NODE_COUNT; node += 1u) {
+        half[node] = 0.5f;
+    }
+    CHECK(btbh_gpu_animation_pose_set_mask(pose, MASK_HALF, half, RIG_NODE_COUNT) == 1u);
+    CHECK(pose_serial(pose) == serial);
+    expect_same_pose(pose, bent_later);
+    /* Another value, another order, other parts: a new key each; back to the first bits: a new key again. */
+    bent_translations[0] += 0.01f;
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(
+        pose, bent_nodes, bent_translations, bent_rotations, bent_scales, 2u) == 1u);
+    CHECK(pose_serial(pose) != serial);
+    serial = pose_serial(pose);
+    bent_translations[0] -= 0.01f;
+    const uint32_t swapped_nodes[2] = {RIG_CHEST, RIG_SPINE};
+    const float swapped_translations[6] = {bent_translations[3], bent_translations[4], bent_translations[5],
+                                           bent_translations[0], bent_translations[1], bent_translations[2]};
+    const float swapped_rotations[8] = {bent_rotations[4], bent_rotations[5], bent_rotations[6], bent_rotations[7],
+                                        bent_rotations[0], bent_rotations[1], bent_rotations[2], bent_rotations[3]};
+    const float swapped_scales[6] = {bent_scales[3], bent_scales[4], bent_scales[5],
+                                     bent_scales[0], bent_scales[1], bent_scales[2]};
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(
+        pose, swapped_nodes, swapped_translations, swapped_rotations, swapped_scales, 2u) == 1u);
+    CHECK(pose_serial(pose) != serial);
+    serial = pose_serial(pose);
+    expect_same_pose(pose, bent_later);
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(pose, bent_nodes, NULL, bent_rotations, bent_scales, 2u) == 1u);
+    CHECK(pose_serial(pose) != serial);
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(
+        pose, bent_nodes, bent_translations, bent_rotations, bent_scales, 2u) == 1u);
+    CHECK(pose_serial(pose) != serial);
+    serial = pose_serial(pose);
+    expect_same_pose(pose, bent_later);
+
+    /* Refusals: each leaves the overrides and the key as they were. */
+    const float not_a_number = nan_value();
+    const uint32_t past = RIG_NODE_COUNT;
+    const uint32_t twice[2] = {RIG_SPINE, RIG_SPINE};
+    uint32_t too_many[RIG_NODE_COUNT + 1u];
+    float many_translations[(RIG_NODE_COUNT + 1u) * 3u];
+    for (uint32_t node = 0u; node <= RIG_NODE_COUNT; node += 1u) {
+        too_many[node] = node % RIG_NODE_COUNT;
+        many_translations[node * 3u] = many_translations[node * 3u + 1u] = many_translations[node * 3u + 2u] = 0.0f;
+    }
+    const float nan_translation[3] = {0.0f, not_a_number, 0.0f};
+    const float infinite_scale[3] = {1.0f, 1.0f, INFINITY};
+    const float zero_rotation[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float tiny_rotation[4] = {1e-7f, 0.0f, 0.0f, 0.0f};
+    const float nan_rotation[4] = {0.0f, 0.0f, not_a_number, 1.0f};
+    const uint32_t spine = RIG_SPINE;
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(NULL, bent_nodes, bent_translations, NULL, NULL, 2u) == 0u);
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(pose, &past, bent_translations, NULL, NULL, 1u) == 0u);
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(pose, twice, bent_translations, NULL, NULL, 2u) == 0u);
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(
+        pose, too_many, many_translations, NULL, NULL, RIG_NODE_COUNT + 1u) == 0u);
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(pose, bent_nodes, NULL, NULL, NULL, 2u) == 0u);
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(pose, &spine, nan_translation, NULL, NULL, 1u) == 0u);
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(pose, &spine, NULL, NULL, infinite_scale, 1u) == 0u);
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(pose, &spine, NULL, zero_rotation, NULL, 1u) == 0u);
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(pose, &spine, NULL, tiny_rotation, NULL, 1u) == 0u);
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(pose, &spine, NULL, nan_rotation, NULL, 1u) == 0u);
+    CHECK(pose_serial(pose) == serial);
+    expect_same_pose(pose, bent_later);
+    /* Every node at once is taken. */
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(
+        pose, too_many, many_translations, NULL, NULL, RIG_NODE_COUNT) == 1u);
+    CHECK(pose_serial(pose) != serial);
+
+    /* Cleared (node_count 0, or NULL nodes): the plain pose's palette and key, to the bit. */
+    const BTBHGPUBonePaletteKey later_key = palette_key(plain_later);
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(pose, bent_nodes, bent_translations, NULL, NULL, 0u) == 1u);
+    expect_same_pose(pose, plain_later);
+    key = palette_key(pose);
+    CHECK(same_key(&later_key, &key));
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(
+        pose, bent_nodes, bent_translations, bent_rotations, bent_scales, 2u) == 1u);
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(pose, NULL, NULL, NULL, NULL, 2u) == 1u);
+    expect_same_pose(pose, plain_later);
+    key = palette_key(pose);
+    CHECK(same_key(&later_key, &key));
+
+    /* A blend: clearing none keeps its key; overrides set and cleared each move it. */
+    const uint32_t two_clips[2] = {BENT_WALK, BENT_SHIN};
+    const float two_times[2] = {0.3f, 0.8f};
+    const float two_weights[2] = {1.0f, 0.5f};
+    BTBHGPUAnimationPose *blend = plain_pose(library, two_clips, two_times, two_weights, 2u);
+    serial = pose_serial(blend);
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(blend, NULL, NULL, NULL, NULL, 0u) == 1u);
+    CHECK(pose_serial(blend) == serial);
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(blend, &spine, bent_translations, NULL, NULL, 1u) == 1u);
+    CHECK(pose_serial(blend) != serial);
+    serial = pose_serial(blend);
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(blend, NULL, NULL, NULL, NULL, 0u) == 1u);
+    CHECK(pose_serial(blend) != serial);
+
+    /* Layers: the overrides go over the layered blend, the other nodes its bits. */
+    const uint32_t layered_clips[2] = {BENT_WALK, BENT_SHIN};
+    const float layered_times[2] = {0.4f, 0.9f};
+    const float layered_weights[2] = {1.0f, 0.7f};
+    const uint32_t layered_ids[2] = {0u, MASK_UPPER};
+    BTBHGPUAnimationPose *layered = rig_pose(library, layered_clips, layered_times, layered_weights, layered_ids, 2u);
+    BTBHGPUAnimationPose *layered_bent =
+        rig_pose(library, layered_clips, layered_times, layered_weights, layered_ids, 2u);
+    CHECK(btbh_gpu_animation_pose_set_node_overrides(
+        layered_bent, bent_nodes, bent_translations, bent_rotations, bent_scales, 2u) == 1u);
+    Locals layered_locals;
+    Locals layered_bent_locals;
+    Locals bent_locals;
+    pose_locals(layered, &layered_locals);
+    pose_locals(layered_bent, &layered_bent_locals);
+    pose_locals(bent_early, &bent_locals);
+    for (uint32_t node = 0u; node < RIG_NODE_COUNT; node += 1u) {
+        CHECK(same_locals_at(node == RIG_SPINE || node == RIG_CHEST ? &bent_locals : &layered_locals,
+            &layered_bent_locals, node));
+    }
+    float layered_world[RIG_NODE_COUNT * 16u];
+    float layered_bent_world[RIG_NODE_COUNT * 16u];
+    CHECK(btbh_gpu_animation_pose_world_matrices(layered, layered_world, RIG_NODE_COUNT) == 1u);
+    CHECK(btbh_gpu_animation_pose_world_matrices(layered_bent, layered_bent_world, RIG_NODE_COUNT) == 1u);
+    for (uint32_t node = 0u; node < RIG_NODE_COUNT; node += 1u) {
+        /* The legs and the pelvis keep their bits; the spine, the chest and what hangs off them move. */
+        const bool moved = node == RIG_SPINE || node == RIG_CHEST || node == RIG_ARM_L || node == RIG_ARM_R ||
+            node == RIG_HEAD;
+        if (moved) {
+            CHECK(max_difference(&layered_world[node * 16u], &layered_bent_world[node * 16u], 16u) > 1e-4f);
+        } else {
+            CHECK(same_bits(&layered_world[node * 16u], &layered_bent_world[node * 16u], 16u));
+        }
+    }
+
+    btbh_gpu_animation_pose_destroy(layered_bent);
+    btbh_gpu_animation_pose_destroy(layered);
+    btbh_gpu_animation_pose_destroy(blend);
+    btbh_gpu_animation_pose_destroy(pose);
+    btbh_gpu_animation_pose_destroy(bent_later);
+    btbh_gpu_animation_pose_destroy(bent_early);
+    btbh_gpu_animation_pose_destroy(plain_later);
+    btbh_gpu_animation_pose_destroy(plain_early);
+    cgltf_free(data);
+    btbh_gpu_animation_library_destroy(library);
+    free(path);
+    test_override_matrix_node();
+    printf("node overrides: %u poses with overrides drawn as the clips holding their values, to the bit (palettes, "
+           "world matrices, local transforms); keys, refusals, clearing, layers and a matrix node checked\n", compared);
+}
+
 int main(void) {
     /* A NULL library. */
     CHECK(btbh_gpu_animation_library_node_count(NULL) == 0u);
@@ -1388,6 +1725,7 @@ int main(void) {
 
     static const char *const fixtures[] = {
         "layered-rig.gltf",
+        "layered-rig-bent.gltf",
         "blended-animation.gltf",
         "root-after-children-skin.gltf",
         "skinned-quad.gltf",
@@ -1424,6 +1762,7 @@ int main(void) {
     test_base_rule(library);
     test_hemisphere(library, negated);
     test_refusals_and_serial(library);
+    test_node_overrides();
     time_blends(library);
     btbh_gpu_animation_library_destroy(negated);
     btbh_gpu_animation_library_destroy(library);
