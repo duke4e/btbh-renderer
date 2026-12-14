@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.46.0] — 2026-12-14
+
+0.46.0: host-set bone transforms on an animation pose, for Be The Bullet Hell v2's Worm. Its spring-chain body is bent
+from code, because no clip fits. One new call and its `HAS_` macro; no shader or struct change. Poses without overrides
+sample, key and draw as in 0.45.1, to the bit. The renderer's check on the candidate `e9263e9c8` and on the release
+(`check.ps1`, Windows, Vulkan, RTX 3070 Ti): 102/102.
+
+Be The Bullet Hell v2 tested the candidate on the Worm. Each frame it overrode 11 spine nodes (translation and
+rotation, scales NULL, in a stable order) on the kaiju's own pose, and no call was refused. The body bent along the
+spring chain through the leap, the landing, death and lying still, by day, at night and on hills. The jaw bones kept
+their clip and rode the overridden head without tearing. FSR 3 at 0.67, with a full leap every 3 frames, showed no
+ghosting or smear on the bending body. The call cost 0.4 µs, and the palette went from 1.8 µs (the clip's) to 3.6 µs
+with v2's own array building. v2's world hashes were the same with the springs as with the clips.
+
 - **Host-set bone transforms on a pose** (`btbh_gpu_animation_pose_set_node_overrides`,
   `BTBH_GPU_HAS_ANIMATION_POSE_NODE_OVERRIDES`), for Be The Bullet Hell v2's Worm: a spring-chain body bent from code,
   where no clip fits. After a pose's samples are blended (`set_samples`, or `set_layered_samples` and its masks), each
