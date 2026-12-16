@@ -692,7 +692,7 @@ right after that frame's `set_samples`; the jaw bones stay on their clip. The ca
 reads the palettes, so it follows the bent body, and so do FSR 3's motion vectors. bindgen picks up the call and the
 macro. CHIMERA, Tyrian3D and v1 need only a rebuild and draw 0.45.1's frames pixel for pixel.
 
-Next (0.47.0, not released; branch `pilot/effect-volumes`; six new shaders, no struct change): effect volumes for v2's
+In 0.47.0 (`v0.47.0`, 2026-12-17; six new shaders, no struct change): effect volumes for v2's
 set pieces (RFC 0038, `BTBH_GPU_SCENE_HAS_EFFECT_VOLUMES`). A batch of `BTBH_GPU_SCENE_SURFACE_EFFECT_VOLUME` (14) on a
 unit-cube mesh draws one of four raymarched effects from rustlab's SFX Lab (MIT; ship `THIRD_PARTY_NOTICES.md` with the
 shaders) in each instance's box.

@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.47.0] — 2026-12-17
+
+0.47.0: effect volumes, for Be The Bullet Hell v2's set pieces (RFC 0038). A new surface variant, a budget call and a
+stats query; six new shaders, every other file 0.46.0's; no struct change. A host that draws no effect volume opens
+none of the new files and draws 0.46.0's frames to the byte. v2 accepted the pilot's shots and costs and asked for the
+cap, the budget, the light floor and the docs; it puts the effects behind an Experiments row and keeps them off on
+mobile. The renderer's check on the candidate `2bace0acf` and on the release (`check.ps1`, Windows, Vulkan, RTX 3070
+Ti): 103/103, 214 shaders.
+
 - **Effect volumes** (RFC 0038, `BTBH_GPU_SCENE_SURFACE_EFFECT_VOLUME` = 14, `BTBHGPUSceneEffectVolumeKind`,
   `BTBH_GPU_SCENE_HAS_EFFECT_VOLUMES`), for Be The Bullet Hell v2's set pieces (burning buildings, the Worm's cave-in,
   the Tide's water column, the Goo's splash): a unit-cube box whose back faces raymarch one of four effects ported
