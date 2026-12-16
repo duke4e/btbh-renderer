@@ -426,6 +426,13 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_model_unlit_fx_lean_soft.frag|fragment"
         "production_model_unlit_fx_lean_volumes.frag|fragment"
         "production_model_unlit_fx_lean_soft_volumes.frag|fragment"
+        # Effect volumes (pilot, BTBH_GPU_SCENE_SURFACE_EFFECT_VOLUME): the proxy box's vertex shader and one fragment
+        # file per effect (ported from rustlab's SFX Lab, MIT: THIRD_PARTY_NOTICES.md).
+        "production_effect_volume.vert|vertex"
+        "production_effect_volume_inferno.frag|fragment"
+        "production_effect_volume_stone_eruption.frag|fragment"
+        "production_effect_volume_waterspout.frag|fragment"
+        "production_effect_volume_slime_splash.frag|fragment"
         # The volumes' heightfield anchor (RFC 0019 phase 2, since 0.29.0, BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT): the
         # froxel pass (and its global-cap variant) and the analytic pass with BTBH_VOLUME_ANCHOR
         # (production_volume_anchor.hlsli), which a frame with an anchored field runs. All three make metallibs.
@@ -654,6 +661,18 @@ if(BTBH_BUILD_GPU_SPIKE)
                 _shader_dependencies
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_model_unlit.frag.hlsl"
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_fx_card.hlsli"
+            )
+        endif()
+        # Effect volumes (pilot): the entry, the resources, the stage table and each effect's port.
+        if(_shader_name MATCHES "^production_effect_volume")
+            file(GLOB _effect_volume_sources "${BTBH_RENDERER_ROOT}/shaders/gpu/sfx/*.hlsli")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_effect_volume_main.hlsli"
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_effect_volume_resources.hlsli"
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_effect_volume_stage.hlsli"
+                ${_effect_volume_sources}
             )
         endif()
         # Vertex shaders built from another's source with a define (RFC 0009's table variant, RFC 0012's lifted ones,
@@ -2795,6 +2814,34 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_dependencies(btbh_gpu_scene_fx_card_smoke btbh_gpu_shaders)
         add_test(NAME btbh_gpu_scene_fx_card_smoke COMMAND btbh_gpu_scene_fx_card_smoke)
         set_tests_properties(btbh_gpu_scene_fx_card_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
+        # PILOT (effect volumes): shots and costs, not a test (btbh_gpu_effect_volume_pilot <folder> [shots|bench|all]).
+        add_executable(btbh_gpu_effect_volume_pilot
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_effect_volume_pilot.c"
+        )
+        target_include_directories(
+            btbh_gpu_effect_volume_pilot
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_effect_volume_pilot
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+        )
+        target_link_libraries(
+            btbh_gpu_effect_volume_pilot
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_effect_volume_pilot PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_effect_volume_pilot PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_effect_volume_pilot btbh_gpu_shaders)
 
         # The dithered height fade (RFC 0028, since 0.31.0, BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE): a faded tower over a
         # contrasting red box and ground, drawn through the prepass and through the _fade files and read back against

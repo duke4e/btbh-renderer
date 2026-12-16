@@ -9,6 +9,7 @@
 #include "btbh_gpu_water_flow.h"
 #include "btbh_gpu_particle.h"
 #include "btbh_gpu_fx_card.h"
+#include "btbh_gpu_effect_volume.h"
 #include "btbh_gpu_distortion.h"
 #include "btbh_gpu_cover.h"
 #include "btbh_gpu_cel.h"
@@ -850,7 +851,7 @@ _Static_assert(BTBH_GPU_SCENE_POST_LEAN_FX_CARDS == 64u && (BTBH_GPU_SCENE_POST_
      BTBH_GPU_SCENE_POST_SSR_FACING_HITS | BTBH_GPU_SCENE_POST_DISTORTION |
      BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION | BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS)) == 0u,
     "the FX cards' lean cut takes post bit 6, a bit of its own (RFC 0026)");
-_Static_assert(BTBH_GPU_SCENE_SURFACE_FX_CARD == 13 && BTBH_GPU_SCENE_SURFACE_COUNT == 14,
+_Static_assert(BTBH_GPU_SCENE_SURFACE_FX_CARD == 13 && BTBH_GPU_SCENE_SURFACE_COUNT == 15,
     "the FX card is surface variant 13 (RFC 0026)");
 
 /* RFC 0022: the lean files' pipelines, [0 static, 1 skinned, 2 with a world-detail table, 3 lifted, 4 lifted with a
@@ -1052,6 +1053,11 @@ struct BTBHGPUSceneRuntime {
        scene_color_sampler (the runtime's clamped, linear sampler) at mip 0, never through its own. */
     BTBHGPUSceneFxPipelines *fx_pipelines[2];
     BTBHGPUTexture *fx_grey_ramp;
+    /* PILOT (effect volumes): each kind's pipelines (the FX sets' shape, only [0][0][0] used), NULL until a batch of it
+       (or a prewarm) made them; the noise lattice (64^3 R8) and its linear, repeating sampler, made with the first. */
+    BTBHGPUSceneFxPipelines *effect_volume_pipelines[BTBH_GPU_SCENE_EFFECT_VOLUME_COUNT];
+    SDL_GPUTexture *effect_volume_noise;
+    SDL_GPUSampler *effect_volume_noise_sampler;
     /* RFC 0016: NULL until a flagged batch made them. */
     BTBHGPUScenePrepassPipelines *prepass_pipelines;
     /* RFC 0022: NULL until a lean frame or prewarm made one; since 0.36.0 (RFC 0032) [0 the plain lean files, 1 their
@@ -4398,6 +4404,10 @@ static bool btbh_gpu_scene_batches_have_soft_fade(
     const bool soft_files = !(runtime->soft_fade_missing[0] && runtime->soft_fade_missing[1]);
     for (uint32_t index = 0u; index < batch_count; ++index) {
         const BTBHGPUSceneGeometryBatch *batch = &batches[index];
+        /* PILOT: an effect volume's rays stop at the scene's distance. */
+        if (btbh_gpu_effect_volume(batch) && (scene_visibility == NULL || scene_visibility[index] != 0u)) {
+            return true;
+        }
         if ((batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE) == 0u ||
             !(btbh_gpu_scene_soft_fade_distance(batch) > 0.0f) ||
             (scene_visibility != NULL && scene_visibility[index] == 0u)) {
@@ -6902,6 +6912,191 @@ static bool btbh_gpu_scene_ensure_fx_pipeline(
     );
 }
 
+/* PILOT (effect volumes): a kind's slot (NULL until its sets are made): indexed as an FX card's (the static vertex
+   shader, no volumes, the soft fade's layout), within by the transparent pass's targets. */
+static SDL_GPUGraphicsPipeline **btbh_gpu_scene_effect_volume_slot(
+    BTBHGPUSceneRuntime *runtime,
+    bool temporal,
+    const BTBHGPUSceneGeometryBatch *batch,
+    BTBHGPUSceneStencilVariant stencil_variant
+) {
+    BTBHGPUSceneFxPipelines *sets = runtime->effect_volume_pipelines[btbh_gpu_effect_volume_kind(batch)];
+    if (sets == NULL) {
+        return NULL;
+    }
+    return &sets->unlit[0][0][1][temporal ? 1u : 0u]
+        [(uint32_t)batch->blend_mode][(uint32_t)batch->depth_compare][(uint32_t)batch->transparency_enabled]
+        [(uint32_t)batch->cull_mode][(uint32_t)stencil_variant];
+}
+
+/* PILOT (effect volumes): the noise lattice the effects sample (btbh_gpu_effect_volume_noise_bytes), made once. */
+static bool btbh_gpu_scene_effect_volume_noise(BTBHGPUWindow *window, BTBHGPUSceneReport *report) {
+    BTBHGPUSceneRuntime *runtime = window->scene_runtime;
+    if (runtime->effect_volume_noise != NULL && runtime->effect_volume_noise_sampler != NULL) {
+        return true;
+    }
+    SDL_GPUDevice *device = window->device->gpu;
+    const uint32_t side = BTBH_GPU_EFFECT_VOLUME_NOISE_SIDE;
+    const uint32_t byte_count = side * side * side;
+    SDL_GPUTextureCreateInfo texture_info;
+    SDL_zero(texture_info);
+    texture_info.type = SDL_GPU_TEXTURETYPE_3D;
+    texture_info.format = SDL_GPU_TEXTUREFORMAT_R8_UNORM;
+    texture_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    texture_info.width = side;
+    texture_info.height = side;
+    texture_info.layer_count_or_depth = side;
+    texture_info.num_levels = 1u;
+    SDL_GPUTexture *texture = SDL_CreateGPUTexture(device, &texture_info);
+    SDL_GPUTransferBufferCreateInfo transfer_info;
+    SDL_zero(transfer_info);
+    transfer_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    transfer_info.size = byte_count;
+    SDL_GPUTransferBuffer *transfer = texture != NULL ? SDL_CreateGPUTransferBuffer(device, &transfer_info) : NULL;
+    uint8_t *mapped = transfer != NULL ? (uint8_t *)SDL_MapGPUTransferBuffer(device, transfer, false) : NULL;
+    bool uploaded = false;
+    if (mapped != NULL) {
+        btbh_gpu_effect_volume_noise_bytes(mapped);
+        SDL_UnmapGPUTransferBuffer(device, transfer);
+        SDL_GPUCommandBuffer *command = SDL_AcquireGPUCommandBuffer(device);
+        SDL_GPUCopyPass *copy = command != NULL ? SDL_BeginGPUCopyPass(command) : NULL;
+        if (copy != NULL) {
+            SDL_GPUTextureTransferInfo source;
+            SDL_zero(source);
+            source.transfer_buffer = transfer;
+            source.pixels_per_row = side;
+            source.rows_per_layer = side;
+            SDL_GPUTextureRegion destination;
+            SDL_zero(destination);
+            destination.texture = texture;
+            destination.w = side;
+            destination.h = side;
+            destination.d = side;
+            SDL_UploadToGPUTexture(copy, &source, &destination, false);
+            SDL_EndGPUCopyPass(copy);
+            uploaded = SDL_SubmitGPUCommandBuffer(command);
+        } else if (command != NULL) {
+            SDL_CancelGPUCommandBuffer(command);
+        }
+    }
+    if (transfer != NULL) {
+        SDL_ReleaseGPUTransferBuffer(device, transfer);
+    }
+    SDL_GPUSampler *sampler = NULL;
+    if (uploaded) {
+        SDL_GPUSamplerCreateInfo sampler_info;
+        SDL_zero(sampler_info);
+        sampler_info.min_filter = SDL_GPU_FILTER_LINEAR;
+        sampler_info.mag_filter = SDL_GPU_FILTER_LINEAR;
+        sampler_info.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+        sampler_info.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+        sampler_info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+        sampler_info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+        sampler = SDL_CreateGPUSampler(device, &sampler_info);
+    }
+    if (sampler == NULL) {
+        if (texture != NULL) {
+            SDL_ReleaseGPUTexture(device, texture);
+        }
+        btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, "Could not make the effect volumes' noise lattice");
+        return false;
+    }
+    runtime->effect_volume_noise = texture;
+    runtime->effect_volume_noise_sampler = sampler;
+    return true;
+}
+
+/* PILOT (effect volumes): a kind's pipeline, made where missing: production_effect_volume.vert beside the static
+   vertex shader and production_effect_volume_<kind>.frag beside the fast unlit shader the frame's variant picks, the
+   transparent pass's targets, the FX card's soft layout (4 samplers, 3 blocks). A missing file fails the call. */
+static bool btbh_gpu_scene_ensure_effect_volume_pipeline(
+    BTBHGPUWindow *window,
+    const char *vertex_shader_path,
+    const char *fragment_shader_path,
+    const char *unshadowed_fragment_shader_path,
+    BTBHGPUShaderFormat project_format,
+    bool temporal,
+    bool radiance_cascades_active,
+    bool shadows_active,
+    bool omni_shadows_active,
+    const BTBHGPUSceneGeometryBatch *batch,
+    BTBHGPUSceneReport *report
+) {
+    BTBHGPUSceneRuntime *runtime = window->scene_runtime;
+    BTBHGPUSceneStencilVariant stencil_variant;
+    if (!btbh_gpu_scene_stencil_variant(batch, &stencil_variant)) {
+        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "Unsupported GPU scene stencil material state");
+        return false;
+    }
+    if (!btbh_gpu_scene_effect_volume_noise(window, report)) {
+        return false;
+    }
+    SDL_GPUGraphicsPipeline **slot = btbh_gpu_scene_effect_volume_slot(runtime, temporal, batch, stencil_variant);
+    if (slot != NULL && *slot != NULL) {
+        return true;
+    }
+    char variant_path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    if (!btbh_gpu_scene_variant_fragment_shader_path(
+            fragment_shader_path,
+            unshadowed_fragment_shader_path,
+            project_format,
+            shadows_active,
+            omni_shadows_active,
+            radiance_cascades_active,
+            false,
+            variant_path,
+            report
+        )) {
+        return false;
+    }
+    const char *extension = project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv";
+    char filename[96];
+    (void)snprintf(filename, sizeof(filename), "production_effect_volume_%s.frag.%s",
+        btbh_gpu_effect_volume_stem(btbh_gpu_effect_volume_kind(batch)), extension);
+    char effect_path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    char vertex_filename[64];
+    (void)snprintf(vertex_filename, sizeof(vertex_filename), "production_effect_volume.vert.%s", extension);
+    char effect_vertex_path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    if (!btbh_gpu_scene_sibling_path(variant_path, filename, effect_path) ||
+        !btbh_gpu_scene_sibling_path(vertex_shader_path, vertex_filename, effect_vertex_path)) {
+        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "An effect volume's shader path is too long");
+        return false;
+    }
+    if (!SDL_GetPathInfo(effect_path, NULL) || !SDL_GetPathInfo(effect_vertex_path, NULL)) {
+        btbh_gpu_scene_file_error(report, "An effect volume's shader", "is missing (build the pilot's shaders)",
+            SDL_GetPathInfo(effect_path, NULL) ? effect_vertex_path : effect_path);
+        return false;
+    }
+    if (slot == NULL) {
+        const uint32_t kind = btbh_gpu_effect_volume_kind(batch);
+        runtime->effect_volume_pipelines[kind] = (BTBHGPUSceneFxPipelines *)calloc(1u, sizeof(BTBHGPUSceneFxPipelines));
+        if (runtime->effect_volume_pipelines[kind] == NULL) {
+            btbh_gpu_scene_error(report, BTBH_GPU_PLATFORM_FAILURE, "Could not allocate an effect volume's pipelines");
+            return false;
+        }
+        slot = btbh_gpu_scene_effect_volume_slot(runtime, temporal, batch, stencil_variant);
+    }
+    return btbh_gpu_scene_create_model_pipeline(
+        window,
+        effect_vertex_path,
+        effect_path,
+        project_format,
+        false,
+        false,
+        /* As an FX card's with the soft fade: the albedo, the noise in the ramp's place, the dig mask, the distance. */
+        4u,
+        /* The material, the dig mask's with the card's, the fade's. */
+        3u,
+        false,
+        temporal,
+        batch,
+        stencil_variant,
+        false,
+        slot,
+        report
+    );
+}
+
 /* 0.27.1: a soft fade batch's pipeline (btbh_gpu_scene_batch_soft_fade), made where missing: its vertex shader as the
    fast unlit pipeline's (static, skinned or lifted) and production_model_unlit_soft.frag (its _volumes sibling with
    `volumes`) beside the fast unlit shader the frame's variant picks, the transparent pass's targets. Its samplers are
@@ -8825,6 +9020,7 @@ static bool btbh_gpu_scene_batch_takes_cover(const BTBHGPUSceneGeometryBatch *ba
     return !btbh_gpu_particle_lit(batch) &&
         batch->surface_variant != BTBH_GPU_SCENE_SURFACE_REFRACT &&
         !btbh_gpu_fx_card(batch) &&
+        !btbh_gpu_effect_volume(batch) &&
         !btbh_gpu_scene_uses_fast_unlit_pipeline(batch);
 }
 
@@ -9049,6 +9245,14 @@ static bool btbh_gpu_scene_validate_world_details(
             const char *problem = btbh_gpu_fx_card_problem(batch);
             if (problem != NULL) {
                 btbh_gpu_scene_refuse_batch(report, index, "surface_variant FX_CARD", problem);
+                return false;
+            }
+        }
+        /* PILOT: what an effect volume may be. */
+        if (btbh_gpu_effect_volume(batch)) {
+            const char *problem = btbh_gpu_effect_volume_problem(batch);
+            if (problem != NULL) {
+                btbh_gpu_scene_refuse_batch(report, index, "surface_variant EFFECT_VOLUME", problem);
                 return false;
             }
         }
@@ -9986,6 +10190,36 @@ BTBH_GPU_SCENE_RUN_NOINLINE SDL_GPUGraphicsPipeline *btbh_gpu_scene_fx_pipeline(
     SDL_GPUGraphicsPipeline **slot =
         btbh_gpu_scene_fx_slot(runtime, lean, temporal, animated, batch, stencil_variant, volumes);
     return slot != NULL ? *slot : NULL;
+}
+
+/* PILOT (effect volumes): a kind's pipeline this frame, as above. */
+BTBH_GPU_SCENE_RUN_NOINLINE SDL_GPUGraphicsPipeline *btbh_gpu_scene_effect_volume_pipeline(
+    BTBHGPUSceneRuntime *runtime,
+    bool temporal,
+    const BTBHGPUSceneGeometryBatch *batch,
+    BTBHGPUSceneStencilVariant stencil_variant
+) {
+    SDL_GPUGraphicsPipeline **slot = btbh_gpu_scene_effect_volume_slot(runtime, temporal, batch, stencil_variant);
+    return slot != NULL ? *slot : NULL;
+}
+
+/* PILOT (effect volumes): the noise lattice in the fast unlit list's entry 1, and slot 1 an FX card's block with the
+   dig mask's only (not read). */
+BTBH_GPU_SCENE_RUN_NOINLINE void btbh_gpu_scene_bind_effect_volume(
+    BTBHGPUSceneRunVerify *verify,
+    SDL_GPUCommandBuffer *command,
+    const BTBHGPUSceneRuntime *runtime,
+    const BTBHGPUSceneDigMaskUniforms *dig_mask,
+    SDL_GPUTextureSamplerBinding *noise_binding
+) {
+    noise_binding->texture = runtime->effect_volume_noise;
+    noise_binding->sampler = runtime->effect_volume_noise_sampler;
+    BTBHGPUSceneFxUniforms uniforms;
+    SDL_zero(uniforms);
+    (void)memcpy(uniforms.dig_mask_origin, dig_mask->origin, sizeof(uniforms.dig_mask_origin));
+    (void)memcpy(uniforms.dig_mask_scale, dig_mask->scale, sizeof(uniforms.dig_mask_scale));
+    btbh_gpu_scene_run_push_fragment_uniforms(verify, command, 1u, &uniforms, (uint32_t)sizeof(uniforms),
+        &btbh_gpu_scene_run_fx_layout);
 }
 
 BTBH_GPU_SCENE_RUN_INLINE void btbh_gpu_scene_run_bind_vertex_samplers(
@@ -11483,6 +11717,7 @@ static bool btbh_gpu_scene_batch_material_source(const BTBHGPUSceneGeometryBatch
         batch->surface_variant != BTBH_GPU_SCENE_SURFACE_REFRACT &&
         !btbh_gpu_particle_lit(batch) &&
         !btbh_gpu_fx_card(batch) &&
+        !btbh_gpu_effect_volume(batch) &&
         ((batch->unlit_enabled != 0u && batch->rc_receiver == 0u) ||
          (batch->emission_energy > 0.0f &&
           (batch->emission_red != 0u ||
@@ -12339,7 +12574,8 @@ static bool btbh_gpu_scene_spot_map_has_casters(
 ) {
     for (uint32_t batch_index = 0u; batches != NULL && batch_index < batch_count; ++batch_index) {
         const BTBHGPUSceneGeometryBatch *batch = &batches[batch_index];
-        if (batch->transparency_enabled != 0u || btbh_gpu_fx_card(batch) || batch->spot_shadow_visible == 0u ||
+        if (batch->transparency_enabled != 0u || btbh_gpu_fx_card(batch) || btbh_gpu_effect_volume(batch) ||
+            batch->spot_shadow_visible == 0u ||
             (spot_visibility != NULL && spot_visibility[batch_index] == 0u) || batch->instance_count == 0u) {
             continue;
         }
@@ -12456,6 +12692,7 @@ static bool btbh_gpu_scene_render_directional_shadow(
                never an FX card, see-through with an additive blend and transparency_enabled 0 too.) */
             if (batch->transparency_enabled != 0u ||
                 btbh_gpu_fx_card(batch) ||
+                btbh_gpu_effect_volume(batch) ||
                 (shadow_index == BTBH_GPU_SCENE_SHADOW_SPOT
                     ? batch->spot_shadow_visible == 0u ||
                         (spot_visibility != NULL && spot_visibility[batch_index] == 0u)
@@ -16786,6 +17023,25 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                 const bool cover = variant == 1u;
                 const bool volumes = variant == 2u;
                 if (variant == 0u ? !want_plain : (cover ? !want_cover : !want_volumes)) {
+                    continue;
+                }
+                /* PILOT: an effect volume takes its kind's pipeline alone (once, with the plain variant). */
+                if (btbh_gpu_effect_volume(batch)) {
+                    if (!volumes && !cover && !btbh_gpu_scene_ensure_effect_volume_pipeline(
+                            window,
+                            vertex_shader_path,
+                            fragment_shader_path,
+                            unshadowed_fragment_shader_path,
+                            shader_format,
+                            setup->temporal_active,
+                            setup->radiance_cascades_active,
+                            setup->shadows_active,
+                            setup->omni_shadows_active,
+                            batch,
+                            report
+                        )) {
+                        return false;
+                    }
                     continue;
                 }
                 /* RFC 0026 (0.28.0): an FX card takes its FX pipeline alone (plain or with the volumes; the lean files'
@@ -23915,8 +24171,12 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                      btbh_gpu_fx_card(batch));
                 /* RFC 0026 (0.28.0): an FX card draws (in the transparent pass only) with its FX pipeline (plain or with
                    the volumes, the lean files' with the frame's lean cut), which this frame's pipelines made. */
-                const bool batch_fx = transparent_phase && btbh_gpu_fx_card(batch);
-                const bool batch_fx_soft = batch_fx && (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE) != 0u;
+                /* PILOT: an effect volume binds as an FX card with the soft fade (its own pipeline, the noise in the
+                   ramp's place). */
+                const bool batch_effect_volume = transparent_phase && btbh_gpu_effect_volume(batch);
+                const bool batch_fx = (transparent_phase && btbh_gpu_fx_card(batch)) || batch_effect_volume;
+                const bool batch_fx_soft = batch_effect_volume ||
+                    (batch_fx && (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE) != 0u);
                 /* 0.27.1: a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE that the fast unlit shader draws takes the
                    soft fade's pipeline (plain or with the volumes, as above), which this frame's pipelines made where
                    its file is there; without it, the batch draws as without the bit. */
@@ -23966,7 +24226,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 /* (RFC 0036 decision 23, 0.45.0: a batch whose draws take the look draws its _cel twin in such a
                    frame; every other batch its full file.) */
                 const bool batch_cel_twin = btbh_gpu_scene_batch_cel_twin(batch, setup.cel_files, drawn_lean_set);
-                SDL_GPUGraphicsPipeline *model_pipeline = batch_fx
+                SDL_GPUGraphicsPipeline *model_pipeline = batch_effect_volume
+                    ? btbh_gpu_scene_effect_volume_pipeline(window->scene_runtime, temporal_active, batch, stencil_variant)
+                    : batch_fx
                     ? btbh_gpu_scene_fx_pipeline(window->scene_runtime, setup.fx_lean, temporal_active, animated, batch,
                         stencil_variant, batch_volume_variant)
                     : batch_soft_fade
@@ -24447,8 +24709,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                             : runtime->fallback_texture->texture;
                         samplers[bound_sampler_count].sampler = runtime->fallback_texture->sampler;
                         bound_sampler_count += 1u;
-                        soft_fade.pixel[2] = batch->surface_parameters0[0];
-                        soft_fade.pixel[3] = scene_distance_ready && batch->surface_parameters0[0] > 0.0f ? 1.0f : 0.0f;
+                        soft_fade.pixel[2] = batch_effect_volume ? 0.0f : batch->surface_parameters0[0];
+                        soft_fade.pixel[3] = scene_distance_ready &&
+                            (batch_effect_volume || batch->surface_parameters0[0] > 0.0f) ? 1.0f : 0.0f;
                         soft_fade.options[0] = btbh_gpu_scene_soft_fade_blend(batch);
                         btbh_gpu_scene_run_push_fragment_uniforms(
                             run_verify,
@@ -24469,7 +24732,10 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                             }
                         }
                     }
-                    if (batch_fx) {
+                    if (batch_effect_volume) {
+                        btbh_gpu_scene_bind_effect_volume(run_verify, command, runtime, &extension_uniforms.dig_mask,
+                            &samplers[1]);
+                    } else if (batch_fx) {
                         /* RFC 0026: the card's ramp in the emission's place, and slot 1 the dig mask's block, then the
                            card's (btbh_gpu_scene_bind_fx_card). */
                         btbh_gpu_scene_bind_fx_card(run_verify, command, runtime, batch, &extension_uniforms.dig_mask,
@@ -29468,6 +29734,23 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
                 sizeof(window->scene_runtime->soft_twin_pipelines->sets) / sizeof(SDL_GPUGraphicsPipeline *)
             );
         }
+        for (uint32_t kind = 0u; kind < (uint32_t)BTBH_GPU_SCENE_EFFECT_VOLUME_COUNT; ++kind) {
+            if (window->scene_runtime->effect_volume_pipelines[kind] != NULL) {
+                btbh_gpu_scene_release_pipeline_array(
+                    device,
+                    &window->scene_runtime->effect_volume_pipelines[kind]->unlit[0][0][0][0][0][0][0][0][0],
+                    sizeof(window->scene_runtime->effect_volume_pipelines[kind]->unlit) / sizeof(SDL_GPUGraphicsPipeline *)
+                );
+            }
+        }
+        if (window->scene_runtime->effect_volume_noise != NULL) {
+            SDL_ReleaseGPUTexture(device, window->scene_runtime->effect_volume_noise);
+            window->scene_runtime->effect_volume_noise = NULL;
+        }
+        if (window->scene_runtime->effect_volume_noise_sampler != NULL) {
+            SDL_ReleaseGPUSampler(device, window->scene_runtime->effect_volume_noise_sampler);
+            window->scene_runtime->effect_volume_noise_sampler = NULL;
+        }
         for (uint32_t cut = 0u; cut < 2u; ++cut) {
             if (window->scene_runtime->fx_pipelines[cut] != NULL) {
                 /* RFC 0026: the FX cards' (the full files', the lean cut's). */
@@ -29580,6 +29863,10 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
     for (uint32_t cut = 0u; cut < 2u; ++cut) {
         free(window->scene_runtime->fx_pipelines[cut]);
         window->scene_runtime->fx_pipelines[cut] = NULL;
+    }
+    for (uint32_t kind = 0u; kind < (uint32_t)BTBH_GPU_SCENE_EFFECT_VOLUME_COUNT; ++kind) {
+        free(window->scene_runtime->effect_volume_pipelines[kind]);
+        window->scene_runtime->effect_volume_pipelines[kind] = NULL;
     }
     if (window->scene_runtime->fx_grey_ramp != NULL) {
         btbh_gpu_texture_destroy(window->scene_runtime->fx_grey_ramp);

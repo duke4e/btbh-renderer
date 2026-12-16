@@ -487,7 +487,7 @@ _Static_assert(sizeof(((BTBHGPUScenePost *)0)->flags) == 1u && BTBH_GPU_SCENE_PO
 
 /* RFC 0026 (0.28.0): the FX card is surface variant 13 (the count 14), its lean cut post bit 6, in the byte that was
    there (bit 7 stays free); no struct grows: the batch keeps its 288 bytes, the post its 432 and flags its byte. */
-_Static_assert(BTBH_GPU_SCENE_SURFACE_FX_CARD == 13 && BTBH_GPU_SCENE_SURFACE_COUNT == 14, "FX_CARD is variant 13");
+_Static_assert(BTBH_GPU_SCENE_SURFACE_FX_CARD == 13 && BTBH_GPU_SCENE_SURFACE_COUNT == 15, "FX_CARD is variant 13");
 _Static_assert(BTBH_GPU_SCENE_POST_LEAN_FX_CARDS == 64, "LEAN_FX_CARDS is post bit 6");
 _Static_assert((BTBH_GPU_SCENE_POST_LEAN_FX_CARDS & (BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO |
     BTBH_GPU_SCENE_POST_SSR_SURFACE_REFLECTIVITY | BTBH_GPU_SCENE_POST_SSR_FACING_HITS |

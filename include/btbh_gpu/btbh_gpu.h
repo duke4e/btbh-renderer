@@ -833,8 +833,40 @@ typedef enum BTBHGPUSceneSurfaceVariant {
      * shader's two (a second frame when z has a fraction, the noise tap with scroll, polar or custom w); on the lean
      * files none more. A renderer before 0.28.0 refuses the variant (13 is past its COUNT). */
     BTBH_GPU_SCENE_SURFACE_FX_CARD = 13,
-    BTBH_GPU_SCENE_SURFACE_COUNT = 14
+    /* PILOT (branch pilot/effect-volumes, not released; no API promise): an effect volume. The batch's mesh is a box
+     * spanning -0.5..0.5 on each axis (a unit cube), placed by each instance's matrix; a fragment shader of the effect's
+     * own raymarches the effect inside it (rustlab's SFX Lab effects, ported: BTBHGPUSceneEffectVolumeKind), stopped
+     * at the scene's surface (the soft fade's distance pass), and blends it premultiplied over the scene.
+     * - surface_parameters0[0]: the kind, a whole number below BTBH_GPU_SCENE_EFFECT_VOLUME_COUNT. [1]: the quality,
+     *   the march's step count's multiplier (0 as 1; 0.25..2). [2], [3] and surface_parameters1 must be 0.
+     * - Each instance: custom x the effect's clock in seconds (its own), colour rgb a linear tint and brightness on the
+     *   effect's light (above 1 allowed), a its opacity.
+     * - The box maps linearly to the effect's stage (btbh_gpu_effect_volume_stage): keep its proportions to draw the
+     *   effect undistorted. A world bend moves the box as a rigid body by its centre's bend.
+     * - Needs: not skinned (a custom mesh or a model), unlit_enabled 1..3, blend_mode BTBH_GPU_SCENE_BLEND_PREMULTIPLIED_ALPHA,
+     *   depth_compare BTBH_GPU_SCENE_DEPTH_ALWAYS and cull_mode BTBH_GPU_SCENE_CULL_FRONT (the box's back faces, so
+     *   that a camera inside it still draws it), no height lift, no world detail, none of the instance flags
+     *   (UV_RECT, LIGHT_FACTOR, PARTICLE_SHADOW) and none of flags2's.
+     * - The effect's solid parts (stone, water, jelly) take the scene's sun and ambient; its glows don't. Casts no
+     *   shadow, is no radiance cascades source, takes no cover, no volumes. */
+    BTBH_GPU_SCENE_SURFACE_EFFECT_VOLUME = 14,
+    BTBH_GPU_SCENE_SURFACE_COUNT = 15
 } BTBHGPUSceneSurfaceVariant;
+
+/* PILOT: the effects an effect volume draws (surface_parameters0[0]), each ported from rustlab's SFX Lab
+ * (https://github.com/octopus7/rustlab, sfxlab/effects/<id>, MIT; THIRD_PARTY_NOTICES.md). Each one's stage (x by y by
+ * z, the floor at y 0) is listed: the box's proportions. */
+typedef enum BTBHGPUSceneEffectVolumeKind {
+    /* inferno: a fire column with smoke, soot and embers; 1 by 1.05 by 1. */
+    BTBH_GPU_SCENE_EFFECT_VOLUME_INFERNO = 0,
+    /* stone-eruption: basalt columns and shards thrust from a glowing fissure, with dust; 1.24 by 1.04 by 1.24. */
+    BTBH_GPU_SCENE_EFFECT_VOLUME_STONE_ERUPTION = 1,
+    /* waterspout: a twisting hollow water funnel with foam and spray; 0.96 by 0.82 by 0.96. */
+    BTBH_GPU_SCENE_EFFECT_VOLUME_WATERSPOUT = 2,
+    /* slime-splash: a jelly glob falling into a puddle, its crown and column, droplets; 0.94 by 0.83 by 0.94. */
+    BTBH_GPU_SCENE_EFFECT_VOLUME_SLIME_SPLASH = 3,
+    BTBH_GPU_SCENE_EFFECT_VOLUME_COUNT = 4
+} BTBHGPUSceneEffectVolumeKind;
 
 /* Defined when BTBH_GPU_SCENE_SURFACE_LIT_PARTICLE exists (RFC 0013, since 0.11.0). */
 #define BTBH_GPU_SCENE_HAS_LIT_PARTICLE 1
@@ -842,6 +874,8 @@ typedef enum BTBHGPUSceneSurfaceVariant {
 #define BTBH_GPU_SCENE_HAS_SURFACE_ICE 1
 /* Defined when BTBH_GPU_SCENE_SURFACE_FX_CARD exists (RFC 0026, since 0.28.0). */
 #define BTBH_GPU_SCENE_HAS_SURFACE_FX_CARD 1
+/* PILOT: defined when BTBH_GPU_SCENE_SURFACE_EFFECT_VOLUME exists (branch pilot/effect-volumes, not released). */
+#define BTBH_GPU_SCENE_HAS_EFFECT_VOLUMES 1
 
 /* How a batch takes part in the horizon-based ambient occlusion (BTBHGPUScenePost.ssao_enabled 2; the
  * occlusion of ssao_enabled 1 takes every batch fully). */
