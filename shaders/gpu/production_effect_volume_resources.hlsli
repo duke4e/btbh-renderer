@@ -1,7 +1,7 @@
 #ifndef PRODUCTION_EFFECT_VOLUME_RESOURCES_HLSLI
 #define PRODUCTION_EFFECT_VOLUME_RESOURCES_HLSLI
 
-// Effect volumes (pilot): the fragment files' resources, laid out as an FX card's with the soft fade (the scene binds
+// Effect volumes (RFC 0038, since 0.47.0): the fragment files' resources, laid out as an FX card's with the soft fade (the scene binds
 // them through the FX card's path): sampler 1 the noise lattice in the ramp's place, sampler 3 the scene's distance;
 // block 0 the material's (the reactive mask's scale), block 2 the soft fade's (the view's inverse view-projection, its
 // camera and 1 / the render size). Samplers 0 and 2 (the albedo, the dig mask) and block 1 are bound, not read.

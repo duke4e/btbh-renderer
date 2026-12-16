@@ -500,6 +500,11 @@ struct BTBHGPUWindow {
        btbh_gpu_window_scene_set_cel_look set (copied), kept until the next call, for every scene present and render
        into a target; zeroed (flags 0): none. */
     BTBHGPUSceneCelLook cel_look;
+    /* RFC 0038 (0.47.0): btbh_gpu_window_scene_set_effect_volume_budget's budget (the defaults while
+       effect_volume_budget_set is false), and what the last scene present did with its effect volumes. */
+    BTBHGPUSceneEffectVolumeBudget effect_volume_budget;
+    bool effect_volume_budget_set;
+    BTBHGPUSceneEffectVolumeStats effect_volume_stats;
     /* Lit volumes (RFC 0019 phase 1; btbh_gpu_scene.c): what btbh_gpu_window_scene_set_volumes set (copied, its volumes
        into volume_list, which volumes.volumes then points at), kept until the next call, for the window's frames;
        volumes_set false: none. volume_report: what the window's last frame drew of them. */

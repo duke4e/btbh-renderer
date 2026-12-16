@@ -1,9 +1,9 @@
 #ifndef BTBH_GPU_EFFECT_VOLUME_H
 #define BTBH_GPU_EFFECT_VOLUME_H
 
-/* PILOT (branch pilot/effect-volumes): BTBH_GPU_SCENE_SURFACE_EFFECT_VOLUME's checks, its files' names, the effects'
- * stages and the noise lattice the effects sample (rustlab's SFX Lab's, the same bytes). btbh_gpu_scene.c and the
- * effect volume smoke include it. */
+/* RFC 0038 (since 0.47.0): BTBH_GPU_SCENE_SURFACE_EFFECT_VOLUME's checks, its files' names, the effects' stages, the
+ * budget's checks and tiers, and the noise lattice the effects sample (rustlab's SFX Lab's, the same bytes).
+ * btbh_gpu_scene.c and the effect volume smoke include it. */
 
 #include "btbh_gpu/btbh_gpu.h"
 #include "btbh_gpu_height_lift.h"
@@ -63,10 +63,18 @@ static inline const char *btbh_gpu_effect_volume_problem(const BTBHGPUSceneGeome
     if (quality != 0.0f && (quality < 0.25f || quality > 2.0f)) {
         return "surface_parameters0[1], the quality, must be 0 (as 1) or 0.25..2";
     }
-    if (batch->surface_parameters0[2] != 0.0f || batch->surface_parameters0[3] != 0.0f ||
+    const float light_floor = batch->surface_parameters0[2];
+    if (!(light_floor >= 0.0f) || light_floor > 1.0f) {
+        return "surface_parameters0[2], the light floor, must be 0..1";
+    }
+    if (batch->surface_parameters0[3] != 0.0f ||
         batch->surface_parameters1[0] != 0.0f || batch->surface_parameters1[1] != 0.0f ||
         batch->surface_parameters1[2] != 0.0f || batch->surface_parameters1[3] != 0.0f) {
-        return "surface_parameters0[2..3] and surface_parameters1 must be 0";
+        return "surface_parameters0[3] and surface_parameters1 must be 0";
+    }
+    if (batch->instance_buffer != NULL) {
+        return "an effect volume's instances are the present's transient ones (the budget reads each one's matrix): "
+            "instance_buffer must be NULL";
     }
     if (batch->animation_library != NULL || batch->animation_pose != NULL) {
         return "an effect volume's box isn't skinned: animation_library and animation_pose must be NULL";
@@ -96,7 +104,88 @@ static inline const char *btbh_gpu_effect_volume_problem(const BTBHGPUSceneGeome
     if (batch->flags2 != 0u) {
         return "an effect volume takes none of flags2's bits (its rays stop at the scene without SOFT_FADE)";
     }
+    if (batch->stencil_reference != 0u || batch->stencil_compare != BTBH_GPU_SCENE_DEPTH_ALWAYS ||
+        batch->stencil_fail != BTBH_GPU_SCENE_STENCIL_KEEP || batch->stencil_depth_fail != BTBH_GPU_SCENE_STENCIL_KEEP ||
+        batch->stencil_pass != BTBH_GPU_SCENE_STENCIL_REPLACE) {
+        return "an effect volume takes no stencil (its half-resolution target has none): stencil_reference 0, "
+            "stencil_compare ALWAYS, stencil_fail and stencil_depth_fail KEEP, stencil_pass REPLACE";
+    }
     return NULL;
+}
+
+/* An instance's tier in a frame (btbh_gpu_effect_volume_rank). */
+#define BTBH_GPU_EFFECT_VOLUME_FULL 0u
+#define BTBH_GPU_EFFECT_VOLUME_HALF 1u
+#define BTBH_GPU_EFFECT_VOLUME_SKIPPED 2u
+#define BTBH_GPU_EFFECT_VOLUME_OFF_SCREEN 3u
+
+/* The budget a window starts with, and a NULL budget's (btbh_gpu_scene_effect_volume_budget_defaults). */
+static inline void btbh_gpu_effect_volume_budget_defaults(BTBHGPUSceneEffectVolumeBudget *budget) {
+    budget->full_max = UINT32_MAX;
+    budget->half_max = UINT32_MAX;
+    budget->half_screen_fraction = BTBH_GPU_SCENE_EFFECT_VOLUME_HALF_SCREEN_FRACTION_DEFAULT;
+    budget->flags = 0u;
+    for (uint32_t index = 0u; index < 4u; ++index) {
+        budget->reserved[index] = 0u;
+    }
+}
+
+/* Why a budget is refused, or NULL. */
+static inline const char *btbh_gpu_effect_volume_budget_problem(const BTBHGPUSceneEffectVolumeBudget *budget) {
+    if (!(budget->half_screen_fraction >= 0.0f) || budget->half_screen_fraction > 1.0f) {
+        return "Effect volume budget: half_screen_fraction must be 0..1";
+    }
+    if (budget->flags != 0u || budget->reserved[0] != 0u || budget->reserved[1] != 0u || budget->reserved[2] != 0u ||
+        budget->reserved[3] != 0u) {
+        return "Effect volume budget: flags and reserved must be 0";
+    }
+    return NULL;
+}
+
+/* One instance as the budget weighs it: its distance from the nearest camera that shows it, the largest fraction of
+   the frame its screen rectangle covers in a view, and its place in the batches' order (ties). */
+typedef struct BTBHGPUEffectVolumeCandidate {
+    float distance;
+    float fraction;
+    uint32_t order;
+    uint32_t slot;
+} BTBHGPUEffectVolumeCandidate;
+
+static inline int btbh_gpu_effect_volume_candidate_compare(const void *left, const void *right) {
+    const BTBHGPUEffectVolumeCandidate *a = (const BTBHGPUEffectVolumeCandidate *)left;
+    const BTBHGPUEffectVolumeCandidate *b = (const BTBHGPUEffectVolumeCandidate *)right;
+    if (a->distance != b->distance) {
+        return a->distance < b->distance ? -1 : 1;
+    }
+    return a->order < b->order ? -1 : (a->order > b->order ? 1 : 0);
+}
+
+/* The budget's tiers for the on-screen candidates, sorted nearest first (ties in order): an instance at least
+   half_screen_fraction of the frame (when that is above 0) wants half resolution, any other full; full_max of those
+   wanting full draw at full resolution, and the rest (with those wanting half) at half up to half_max, nearest first;
+   the rest are skipped. tiers[slot] takes each one's tier. */
+static inline void btbh_gpu_effect_volume_rank(
+    const BTBHGPUSceneEffectVolumeBudget *budget,
+    const BTBHGPUEffectVolumeCandidate *sorted,
+    uint32_t count,
+    uint8_t *tiers
+) {
+    uint32_t full_left = budget->full_max;
+    uint32_t half_left = budget->half_max;
+    for (uint32_t index = 0u; index < count; ++index) {
+        const BTBHGPUEffectVolumeCandidate *candidate = &sorted[index];
+        const bool wants_half =
+            budget->half_screen_fraction > 0.0f && candidate->fraction >= budget->half_screen_fraction;
+        uint8_t tier = (uint8_t)BTBH_GPU_EFFECT_VOLUME_SKIPPED;
+        if (!wants_half && full_left > 0u) {
+            tier = (uint8_t)BTBH_GPU_EFFECT_VOLUME_FULL;
+            full_left -= full_left != UINT32_MAX ? 1u : 0u;
+        } else if (half_left > 0u) {
+            tier = (uint8_t)BTBH_GPU_EFFECT_VOLUME_HALF;
+            half_left -= half_left != UINT32_MAX ? 1u : 0u;
+        }
+        tiers[candidate->slot] = tier;
+    }
 }
 
 /* SFX Lab's lattice (sfxlab/src/render.rs, Noise::new): 64^3 bytes, x fastest, then y, then z, each the top byte of

@@ -1,7 +1,7 @@
 #ifndef PRODUCTION_EFFECT_VOLUME_MAIN_HLSLI
 #define PRODUCTION_EFFECT_VOLUME_MAIN_HLSLI
 
-// Effect volumes (pilot): the fragment files' entry, after production_effect_volume_resources.hlsli and one effect
+// Effect volumes (RFC 0038, since 0.47.0): the fragment files' entry, after production_effect_volume_resources.hlsli and one effect
 // (sfx/sfx_*.hlsli, which defines sfx_effect). The proxy's back faces draw with no depth test; each pixel casts the
 // view's ray through the stage, stopped at the scene's distance (the soft fade's pass), and blends the effect's
 // premultiplied result over the scene.
@@ -61,6 +61,7 @@ EffectVolumeOutput main(EffectVolumeInput input)
     sfx_sun_direction = input.sun_stage.xyz;
     sfx_sun_colour = input.sun_colour.rgb;
     sfx_ambient_colour = input.ambient.rgb;
+    sfx_light_floor = input.params.z;
     const float4 effect = sfx_effect(ro, rd, scene_t, input.params.x, input.params.y);
     EffectVolumeOutput output;
     const float alpha = saturate(effect.a) * input.tint.a;

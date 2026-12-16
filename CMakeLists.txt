@@ -426,13 +426,15 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_model_unlit_fx_lean_soft.frag|fragment"
         "production_model_unlit_fx_lean_volumes.frag|fragment"
         "production_model_unlit_fx_lean_soft_volumes.frag|fragment"
-        # Effect volumes (pilot, BTBH_GPU_SCENE_SURFACE_EFFECT_VOLUME): the proxy box's vertex shader and one fragment
-        # file per effect (ported from rustlab's SFX Lab, MIT: THIRD_PARTY_NOTICES.md).
+        # Effect volumes (RFC 0038, since 0.47.0, BTBH_GPU_SCENE_SURFACE_EFFECT_VOLUME): the proxy box's vertex shader,
+        # one fragment file per effect (ported from rustlab's SFX Lab, MIT: THIRD_PARTY_NOTICES.md) and the half
+        # resolution's composite.
         "production_effect_volume.vert|vertex"
         "production_effect_volume_inferno.frag|fragment"
         "production_effect_volume_stone_eruption.frag|fragment"
         "production_effect_volume_waterspout.frag|fragment"
         "production_effect_volume_slime_splash.frag|fragment"
+        "production_effect_volume_composite.frag|fragment"
         # The volumes' heightfield anchor (RFC 0019 phase 2, since 0.29.0, BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT): the
         # froxel pass (and its global-cap variant) and the analytic pass with BTBH_VOLUME_ANCHOR
         # (production_volume_anchor.hlsli), which a frame with an anchored field runs. All three make metallibs.
@@ -663,7 +665,7 @@ if(BTBH_BUILD_GPU_SPIKE)
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_fx_card.hlsli"
             )
         endif()
-        # Effect volumes (pilot): the entry, the resources, the stage table and each effect's port.
+        # Effect volumes (RFC 0038): the entry, the resources, the stage table and each effect's port.
         if(_shader_name MATCHES "^production_effect_volume")
             file(GLOB _effect_volume_sources "${BTBH_RENDERER_ROOT}/shaders/gpu/sfx/*.hlsli")
             list(
@@ -2815,33 +2817,39 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(NAME btbh_gpu_scene_fx_card_smoke COMMAND btbh_gpu_scene_fx_card_smoke)
         set_tests_properties(btbh_gpu_scene_fx_card_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
-        # PILOT (effect volumes): shots and costs, not a test (btbh_gpu_effect_volume_pilot <folder> [shots|bench|all]).
-        add_executable(btbh_gpu_effect_volume_pilot
-            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_effect_volume_pilot.c"
+        # Effect volumes (RFC 0038, since 0.47.0, BTBH_GPU_SCENE_SURFACE_EFFECT_VOLUME): the budget's rules and a batch's
+        # refusals, then on the GPU a close inferno at half resolution against full, skipped and off the screen (the frame
+        # without it to the byte), one batch's instances at full, half and skipped, the light floor at night, a present's
+        # refusal, two views (present_views) and FSR 3 (hidden windows). With a folder, the shots and the bench
+        # (btbh_gpu_effect_volume_smoke <folder> [shots|bench|all]).
+        add_executable(btbh_gpu_effect_volume_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_effect_volume_smoke.c"
         )
         target_include_directories(
-            btbh_gpu_effect_volume_pilot
+            btbh_gpu_effect_volume_smoke
             PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
         )
-        target_compile_definitions(btbh_gpu_effect_volume_pilot
+        target_compile_definitions(btbh_gpu_effect_volume_smoke
             PRIVATE
                 SDL_MAIN_HANDLED
                 BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
         )
         target_link_libraries(
-            btbh_gpu_effect_volume_pilot
+            btbh_gpu_effect_volume_smoke
             PRIVATE
                 btbh_gpu
                 SDL3::SDL3-static
         )
         if(MSVC)
-            target_compile_options(btbh_gpu_effect_volume_pilot PRIVATE /W4 /WX)
+            target_compile_options(btbh_gpu_effect_volume_smoke PRIVATE /W4 /WX)
         else()
-            target_compile_options(btbh_gpu_effect_volume_pilot PRIVATE
+            target_compile_options(btbh_gpu_effect_volume_smoke PRIVATE
                 -Wall -Wextra -Wpedantic -Werror
             )
         endif()
-        add_dependencies(btbh_gpu_effect_volume_pilot btbh_gpu_shaders)
+        add_dependencies(btbh_gpu_effect_volume_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_effect_volume_smoke COMMAND btbh_gpu_effect_volume_smoke)
+        set_tests_properties(btbh_gpu_effect_volume_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
         # The dithered height fade (RFC 0028, since 0.31.0, BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE): a faded tower over a
         # contrasting red box and ground, drawn through the prepass and through the _fade files and read back against

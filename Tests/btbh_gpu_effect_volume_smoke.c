@@ -1,15 +1,26 @@
-/* PILOT (branch pilot/effect-volumes): BTBH_GPU_SCENE_SURFACE_EFFECT_VOLUME's shots and costs, not a test.
+/* The effect volume smoke (RFC 0038, since 0.47.0; BTBH_GPU_SCENE_SURFACE_EFFECT_VOLUME), and its shots and costs.
  *
- * btbh_gpu_effect_volume_pilot <folder> [shots|bench|all]
+ * btbh_gpu_effect_volume_smoke                          the checks (CTest)
+ * btbh_gpu_effect_volume_smoke <folder> [shots|bench|all]
+ *
+ * The checks: the budget's rules (the defaults, its refusals, the ranking) and a batch's (each refusal); then on the
+ * GPU (Vulkan, or Metal on Apple; skipped with 77 without a device or the shaders), into a 256 x 144 target: a close
+ * inferno (most of the frame) drawn at half resolution by the default budget, at full with the fraction 0, the two
+ * within a share of what the effect adds to the frame; skipped by a budget of none (the frame without the effect to
+ * the byte, a refused budget keeping it); off the screen behind the camera (the same); three instances of one batch
+ * at full, half and skipped, against the two drawn to the byte; the light floor brightening a waterspout at night;
+ * a present refusing a floor past 1. In the window: two views (present_views) whose halves match, and FSR 3.
  *
  * shots: v2's cameras (classic: yaw -60, pitch -45, 45 degree lens, about 31 cells across a 16:9 screen; top-down:
- *   yaw 180, pitch -88, 1.2 times nearer, the world bent by 1 / 160), day and night, at 1920 x 1080, the four effects
- *   at a burning building's size (one cell is one unit) among lit boxes; and a contact sheet of each effect close up
- *   at four times. PNGs into <folder>.
+ *   yaw 180, pitch -88, 1.2 times nearer, the world bent by 1 / 160), day and night (the waterspout with a light floor
+ *   of 0.35 at night), at 1920 x 1080, the four effects at a burning building's size (one cell is one unit) among lit
+ *   boxes; a contact sheet of each effect close up at four times; the light floor at night (0, 0.2, 0.35, 0.5); a
+ *   close inferno at full and at half resolution side by side. PNGs into <folder>.
  * bench: the classic camera at 1920 x 1080, wall-clock frame times (render into a target, the GPU waited for at the
  *   start and the end of each sample) of the scene without effects and with 1, 5 and 10 instances of each kind at
- *   quality 1 and 0.5, and one close up (most of the screen); the medians of three samples, interleaved. A table to
- *   stdout and <folder>/bench.txt. Hold the machine's perf lock around it. */
+ *   quality 1 and 0.5, ten infernos with four at full resolution, and one close up (most of the screen) at full and
+ *   at half resolution; the medians of three samples, interleaved. A table to stdout and <folder>/bench.txt. Hold the
+ *   machine's perf lock around it. */
 
 #if defined(_MSC_VER)
 #define _CRT_SECURE_NO_WARNINGS
@@ -18,6 +29,7 @@
 #include "btbh_gpu/btbh_gpu.h"
 #include "btbh_gpu_internal.h"
 #include "btbh_gpu_effect_volume.h"
+#include "btbh_gpu_smoke_present.h"
 
 #include <SDL3/SDL_gpu.h>
 #include <SDL3/SDL_hints.h>
@@ -30,13 +42,13 @@
 #include <string.h>
 
 #if defined(__APPLE__)
-#define PILOT_SHADER_EXTENSION ".metallib"
-#define PILOT_SHADER_FORMAT BTBH_GPU_SHADER_FORMAT_METALLIB
-#define PILOT_BACKEND BTBH_GPU_BACKEND_METAL
+#define SMOKE_SHADER_EXTENSION ".metallib"
+#define SMOKE_SHADER_FORMAT BTBH_GPU_SHADER_FORMAT_METALLIB
+#define SMOKE_BACKEND BTBH_GPU_BACKEND_METAL
 #else
-#define PILOT_SHADER_EXTENSION ".spv"
-#define PILOT_SHADER_FORMAT BTBH_GPU_SHADER_FORMAT_SPIRV
-#define PILOT_BACKEND BTBH_GPU_BACKEND_VULKAN
+#define SMOKE_SHADER_EXTENSION ".spv"
+#define SMOKE_SHADER_FORMAT BTBH_GPU_SHADER_FORMAT_SPIRV
+#define SMOKE_BACKEND BTBH_GPU_BACKEND_VULKAN
 #endif
 
 #define FLOATS 24u
@@ -47,7 +59,7 @@
 #define TILE 360u
 #define PI_F 3.14159265f
 
-/* Evaluated in release builds too (the pilot runs as Release, where assert is gone). */
+/* Evaluated in release builds too (the shots and the bench run as Release, where assert is gone). */
 #define CHECK(condition)                                                                    \
     do {                                                                                    \
         if (!(condition)) {                                                                 \
@@ -528,6 +540,10 @@ static void game_scene(const Assets *assets, Scene *scene, bool top_down, bool n
     for (uint32_t kind = 1u; kind < 4u; ++kind) {
         add_effect(assets, scene, kind, 1.0f, spots[kind][0], spots[kind][1], kind_cells[kind], shot_times[kind]);
     }
+    if (night) {
+        /* (RFC 0038: the waterspout's light floor, so that it reads under the moon.) */
+        scene->batches[scene->batch_count - 2u].surface_parameters0[2] = 0.35f;
+    }
 }
 
 /* One effect close up, on its own patch of ground (the classic camera's angles, nearer). */
@@ -556,7 +572,7 @@ static BTBHGPUResult render_scene(const Assets *assets, BTBHGPUTexture *target, 
         shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
         shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
         shader_paths[8], shader_paths[9], shader_paths[10],
-        PILOT_SHADER_FORMAT, width, height,
+        SMOKE_SHADER_FORMAT, width, height,
         scene->camera.view_projection, scene->camera.right, scene->camera.up, scene->camera.position,
         &scene->lighting, &scene->post,
         &scene->instances[0][0], scene->instance_count, scene->instance_count,
@@ -572,6 +588,15 @@ static void render_or_die(const Assets *assets, BTBHGPUTexture *target, const Sc
         fprintf(stderr, "%s: %s\n", name, report.message);
         exit(1);
     }
+}
+
+static void set_budget(const Assets *assets, uint32_t full_max, uint32_t half_max, float fraction) {
+    BTBHGPUSceneEffectVolumeBudget budget;
+    btbh_gpu_scene_effect_volume_budget_defaults(&budget);
+    budget.full_max = full_max;
+    budget.half_max = half_max;
+    budget.half_screen_fraction = fraction;
+    CHECK(btbh_gpu_window_scene_set_effect_volume_budget(assets->window, &budget, NULL) == BTBH_GPU_OK);
 }
 
 static void write_png(const char *folder, const char *name, const uint8_t *pixels, uint32_t width, uint32_t height) {
@@ -635,8 +660,48 @@ static void shots(const Assets *assets, const char *folder) {
         }
     }
     write_png(folder, "effect-volumes-close-up-sheet", sheet, sheet_width, sheet_width);
+    /* The light floor at night: the waterspout close up at floors 0, 0.2, 0.35 and 0.5. */
+    static const float floors[4] = { 0.0f, 0.2f, 0.35f, 0.5f };
+    for (uint32_t column = 0u; column < 4u; ++column) {
+        close_scene(assets, &scene, BTBH_GPU_SCENE_EFFECT_VOLUME_WATERSPOUT, 2.0f, 5.2f, 1.0f, 1.0f);
+        scene_light(&scene, true);
+        scene.batches[scene.batch_count - 1u].surface_parameters0[2] = floors[column];
+        render_or_die(assets, tile, &scene, TILE, TILE, "floor");
+        render_or_die(assets, tile, &scene, TILE, TILE, "floor");
+        uint8_t *pixels = read_texture(assets->window, tile);
+        for (uint32_t row = 0u; row < TILE; ++row) {
+            memcpy(&sheet[(((size_t)row * sheet_width) + (size_t)column * TILE) * 4u], &pixels[(size_t)row * TILE * 4u],
+                (size_t)TILE * 4u);
+        }
+        free(pixels);
+    }
+    write_png(folder, "effect-volumes-night-light-floor", sheet, sheet_width, TILE);
     free(sheet);
     btbh_gpu_texture_destroy(tile);
+    /* A close inferno (a kaiju cam by a fire) at full and at half resolution, 960 x 540 each, side by side. */
+    const uint32_t half_width = WIDTH / 2u;
+    const uint32_t half_height = HEIGHT / 2u;
+    BTBHGPUTexture *pair = btbh_gpu_window_render_target_create(assets->window, half_width, half_height,
+        BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
+    CHECK(pair != NULL);
+    uint8_t *both = calloc((size_t)WIDTH * half_height * 4u, 1u);
+    CHECK(both != NULL);
+    for (uint32_t column = 0u; column < 2u; ++column) {
+        set_budget(assets, UINT32_MAX, UINT32_MAX, column == 0u ? 0.0f : 0.15f);
+        close_scene(assets, &scene, BTBH_GPU_SCENE_EFFECT_VOLUME_INFERNO, shot_times[0], 4.2f,
+            (float)WIDTH / (float)HEIGHT, 1.0f);
+        render_or_die(assets, pair, &scene, half_width, half_height, "full or half");
+        uint8_t *pixels = read_texture(assets->window, pair);
+        for (uint32_t row = 0u; row < half_height; ++row) {
+            memcpy(&both[(((size_t)row * WIDTH) + (size_t)column * half_width) * 4u],
+                &pixels[(size_t)row * half_width * 4u], (size_t)half_width * 4u);
+        }
+        free(pixels);
+    }
+    set_budget(assets, UINT32_MAX, UINT32_MAX, BTBH_GPU_SCENE_EFFECT_VOLUME_HALF_SCREEN_FRACTION_DEFAULT);
+    write_png(folder, "effect-volumes-close-full-and-half", both, WIDTH, half_height);
+    free(both);
+    btbh_gpu_texture_destroy(pair);
 }
 
 /* ------------------------------------------------------------------------------------------------- bench */
@@ -644,14 +709,20 @@ static void shots(const Assets *assets, const char *folder) {
 #define BENCH_WARM 12
 #define BENCH_FRAMES 48
 #define BENCH_SAMPLES 3
-#define BENCH_CONFIGS 32
+#define BENCH_CONFIGS 40
 
 typedef struct BenchConfig {
     char name[64];
     Scene scene;
+    /* Its budget: full_max, and the half-resolution fraction. */
+    uint32_t full_max;
+    float half_fraction;
     double times[BENCH_SAMPLES];
     uint32_t sample_count;
     uint32_t instances;
+    /* The instances drawn at full and at half resolution (the stats of its first frame). */
+    uint32_t full_count;
+    uint32_t half_count;
 } BenchConfig;
 
 static BenchConfig configs[BENCH_CONFIGS];
@@ -701,6 +772,10 @@ static void bench(const Assets *assets, const char *folder) {
     BTBHGPUTexture *target = btbh_gpu_window_render_target_create(assets->window, WIDTH, HEIGHT,
         BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
     CHECK(target != NULL);
+    for (uint32_t index = 0u; index < BENCH_CONFIGS; ++index) {
+        configs[index].full_max = UINT32_MAX;
+        configs[index].half_fraction = BTBH_GPU_SCENE_EFFECT_VOLUME_HALF_SCREEN_FRACTION_DEFAULT;
+    }
     uint32_t config_count = 0u;
     (void)snprintf(configs[config_count].name, sizeof(configs[0].name), "no effects");
     bench_scene(assets, &configs[config_count].scene, -1, 0u, 1.0f);
@@ -718,23 +793,42 @@ static void bench(const Assets *assets, const char *folder) {
             }
         }
     }
-    /* The close ups: one effect over most of a 1920 x 1080 frame (what a kaiju cam near a fire would draw). */
-    for (int kind = 0; kind < 4; ++kind) {
+    /* Ten infernos with four at full resolution (the budget's full_max), the rest at half; and all ten at half. */
+    for (uint32_t full = 0u; full < 2u; ++full) {
         BenchConfig *config = &configs[config_count++];
-        (void)snprintf(config->name, sizeof(config->name), "%s close-up q1.0", kind_names[kind]);
-        config->instances = 1u;
-        close_scene(assets, &config->scene, (uint32_t)kind, shot_times[kind], 4.2f, (float)WIDTH / (float)HEIGHT,
-            1.0f);
+        (void)snprintf(config->name, sizeof(config->name), "inferno x10 q1.0 full %u", full * 4u);
+        config->instances = 10u;
+        config->full_max = full * 4u;
+        bench_scene(assets, &config->scene, 0, 10u, 1.0f);
+    }
+    /* The close ups: one effect over most of a 1920 x 1080 frame (what a kaiju cam near a fire would draw), at full
+       resolution (the fraction 0) and at half (the default budget). */
+    for (int half = 0; half < 2; ++half) {
+        for (int kind = 0; kind < 4; ++kind) {
+            BenchConfig *config = &configs[config_count++];
+            (void)snprintf(config->name, sizeof(config->name), "%s close-up q1.0 %s", kind_names[kind],
+                half == 1 ? "half" : "full");
+            config->instances = 1u;
+            config->half_fraction = half == 1 ? BTBH_GPU_SCENE_EFFECT_VOLUME_HALF_SCREEN_FRACTION_DEFAULT : 0.0f;
+            close_scene(assets, &config->scene, (uint32_t)kind, shot_times[kind], 4.2f, (float)WIDTH / (float)HEIGHT,
+                1.0f);
+        }
     }
     CHECK(config_count <= BENCH_CONFIGS);
     SDL_GPUDevice *device = assets->window->device->gpu;
     for (uint32_t index = 0u; index < config_count; ++index) {
         /* (The pipelines, before anything is timed.) */
+        set_budget(assets, configs[index].full_max, UINT32_MAX, configs[index].half_fraction);
         render_or_die(assets, target, &configs[index].scene, WIDTH, HEIGHT, configs[index].name);
+        BTBHGPUSceneEffectVolumeStats stats;
+        btbh_gpu_window_scene_effect_volume_stats(assets->window, &stats);
+        configs[index].full_count = stats.full_count;
+        configs[index].half_count = stats.half_count;
     }
     for (uint32_t sample = 0u; sample < BENCH_SAMPLES; ++sample) {
         for (uint32_t index = 0u; index < config_count; ++index) {
             BenchConfig *config = &configs[index];
+            set_budget(assets, config->full_max, UINT32_MAX, config->half_fraction);
             uint64_t started = 0u;
             for (int frame = 0; frame < BENCH_WARM + BENCH_FRAMES; ++frame) {
                 if (frame == BENCH_WARM) {
@@ -758,7 +852,7 @@ static void bench(const Assets *assets, const char *folder) {
         }
         fprintf(out, "effect volumes, %ux%u, wall-clock ms a frame (median of %d samples of %d frames)\n", WIDTH,
             HEIGHT, BENCH_SAMPLES, BENCH_FRAMES);
-        fprintf(out, "%-34s %9s %9s %12s\n", "config", "frame", "+effects", "per instance");
+        fprintf(out, "%-34s %9s %9s %12s %10s\n", "config", "frame", "+effects", "per instance", "full/half");
         for (uint32_t index = 0u; index < config_count; ++index) {
             const double time = median3(configs[index].times, configs[index].sample_count);
             const BenchConfig *config = &configs[index];
@@ -766,10 +860,11 @@ static void bench(const Assets *assets, const char *folder) {
             if (index == 0u) {
                 fprintf(out, "%-34s %9.3f\n", config->name, time);
             } else if (close_up) {
-                fprintf(out, "%-34s %9.3f %9s %12s\n", config->name, time, "(own)", "");
+                fprintf(out, "%-34s %9.3f %9s %12s %6u/%u\n", config->name, time, "(own)", "", config->full_count,
+                    config->half_count);
             } else {
-                fprintf(out, "%-34s %9.3f %9.3f %12.3f\n", config->name, time, time - base,
-                    (time - base) / (double)config->instances);
+                fprintf(out, "%-34s %9.3f %9.3f %12.3f %6u/%u\n", config->name, time, time - base,
+                    (time - base) / (double)config->instances, config->full_count, config->half_count);
             }
         }
     }
@@ -777,6 +872,7 @@ static void bench(const Assets *assets, const char *folder) {
         fclose(file);
     }
     /* The close ups' own scene without the effect, for their difference. */
+    set_budget(assets, UINT32_MAX, UINT32_MAX, BTBH_GPU_SCENE_EFFECT_VOLUME_HALF_SCREEN_FRACTION_DEFAULT);
     Scene *plain = &configs[0].scene;
     for (int kind = 0; kind < 4; ++kind) {
         close_scene(assets, plain, (uint32_t)kind, shot_times[kind], 4.2f, (float)WIDTH / (float)HEIGHT, 1.0f);
@@ -795,48 +891,467 @@ static void bench(const Assets *assets, const char *folder) {
             samples[sample] = (double)(SDL_GetTicksNS() - started) / 1.0e6 / BENCH_FRAMES;
         }
         const double without = median3(samples, BENCH_SAMPLES);
-        const double with = median3(configs[config_count - 4u + (uint32_t)kind].times, BENCH_SAMPLES);
-        printf("%-34s without the effect %7.3f, the effect %7.3f\n", configs[config_count - 4u + (uint32_t)kind].name,
-            without, with - without);
-        file = fopen(path, "a");
-        if (file != NULL) {
-            fprintf(file, "%-34s without the effect %7.3f, the effect %7.3f\n",
-                configs[config_count - 4u + (uint32_t)kind].name, without, with - without);
-            fclose(file);
+        for (uint32_t half = 0u; half < 2u; ++half) {
+            const BenchConfig *config = &configs[config_count - 8u + half * 4u + (uint32_t)kind];
+            const double with = median3(config->times, BENCH_SAMPLES);
+            printf("%-34s without the effect %7.3f, the effect %7.3f\n", config->name, without, with - without);
+            file = fopen(path, "a");
+            if (file != NULL) {
+                fprintf(file, "%-34s without the effect %7.3f, the effect %7.3f\n", config->name, without,
+                    with - without);
+                fclose(file);
+            }
         }
     }
     btbh_gpu_texture_destroy(target);
+}
+
+/* ------------------------------------------------------------------------------------------------- checks */
+
+#define CHECK_WIDTH 256u
+#define CHECK_HEIGHT 144u
+#define CHECK_TEXELS (CHECK_WIDTH * CHECK_HEIGHT)
+
+static int checks;
+
+static void pass(const char *what) {
+    checks += 1;
+    printf("  ok: %s\n", what);
+}
+
+static BTBHGPUSceneEffectVolumeStats stats_of(const Assets *assets) {
+    BTBHGPUSceneEffectVolumeStats stats;
+    memset(&stats, 0xff, sizeof(stats));
+    btbh_gpu_window_scene_effect_volume_stats(assets->window, &stats);
+    return stats;
+}
+
+static void expect_stats(const Assets *assets, uint32_t full, uint32_t half, uint32_t skipped, uint32_t off_screen,
+    const char *what) {
+    const BTBHGPUSceneEffectVolumeStats stats = stats_of(assets);
+    if (stats.full_count != full || stats.half_count != half || stats.skipped_count != skipped ||
+        stats.off_screen_count != off_screen) {
+        fprintf(stderr, "%s: stats full %u half %u skipped %u off %u, wanted %u %u %u %u\n", what, stats.full_count,
+            stats.half_count, stats.skipped_count, stats.off_screen_count, full, half, skipped, off_screen);
+        exit(1);
+    }
+    pass(what);
+}
+
+/* The mean of |a - b| over the colour channels, in levels. */
+static double mean_difference(const uint8_t *a, const uint8_t *b, uint32_t texels) {
+    double sum = 0.0;
+    for (uint32_t index = 0u; index < texels; ++index) {
+        for (uint32_t channel = 0u; channel < 3u; ++channel) {
+            sum += fabs((double)a[index * 4u + channel] - (double)b[index * 4u + channel]);
+        }
+    }
+    return sum / (3.0 * (double)texels);
+}
+
+static double mean_level(const uint8_t *a, uint32_t texels) {
+    double sum = 0.0;
+    for (uint32_t index = 0u; index < texels; ++index) {
+        sum += (double)a[index * 4u] + (double)a[index * 4u + 1u] + (double)a[index * 4u + 2u];
+    }
+    return sum / (3.0 * (double)texels);
+}
+
+static uint8_t *render_read(const Assets *assets, BTBHGPUTexture *target, const Scene *scene, const char *name) {
+    render_or_die(assets, target, scene, CHECK_WIDTH, CHECK_HEIGHT, name);
+    return read_texture(assets->window, target);
+}
+
+/* The budget's rules and a batch's, on the CPU. */
+static void check_rules(const Assets *assets) {
+    puts("the rules:");
+    BTBHGPUSceneEffectVolumeBudget budget;
+    memset(&budget, 0xab, sizeof(budget));
+    btbh_gpu_scene_effect_volume_budget_defaults(&budget);
+    CHECK(budget.full_max == UINT32_MAX && budget.half_max == UINT32_MAX && budget.flags == 0u);
+    CHECK(budget.half_screen_fraction == BTBH_GPU_SCENE_EFFECT_VOLUME_HALF_SCREEN_FRACTION_DEFAULT);
+    CHECK(budget.reserved[0] == 0u && budget.reserved[3] == 0u);
+    btbh_gpu_scene_effect_volume_budget_defaults(NULL);
+    pass("the defaults (no limits, half resolution from 15% of the frame)");
+    CHECK(btbh_gpu_effect_volume_budget_problem(&budget) == NULL);
+    static const float bad_fractions[3] = { -0.1f, 1.5f, NAN };
+    for (int index = 0; index < 3; ++index) {
+        BTBHGPUSceneEffectVolumeBudget bad = budget;
+        bad.half_screen_fraction = bad_fractions[index];
+        CHECK(btbh_gpu_effect_volume_budget_problem(&bad) != NULL);
+    }
+    BTBHGPUSceneEffectVolumeBudget bad = budget;
+    bad.flags = 1u;
+    CHECK(btbh_gpu_effect_volume_budget_problem(&bad) != NULL);
+    bad = budget;
+    bad.reserved[2] = 1u;
+    CHECK(btbh_gpu_effect_volume_budget_problem(&bad) != NULL);
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    CHECK(btbh_gpu_window_scene_set_effect_volume_budget(NULL, &budget, &report) == BTBH_GPU_INVALID_ARGUMENT);
+    bad = budget;
+    bad.half_screen_fraction = 2.0f;
+    CHECK(btbh_gpu_window_scene_set_effect_volume_budget(assets->window, &bad, &report) == BTBH_GPU_INVALID_ARGUMENT);
+    CHECK(report.result == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, "half_screen_fraction") != NULL);
+    CHECK(btbh_gpu_window_scene_set_effect_volume_budget(assets->window, NULL, &report) == BTBH_GPU_OK);
+    CHECK(report.result == BTBH_GPU_OK && report.message[0] == '\0');
+    btbh_gpu_window_scene_effect_volume_stats(NULL, NULL);
+    btbh_gpu_window_scene_effect_volume_stats(assets->window, NULL);
+    pass("a budget's refusals (fraction outside 0..1 or NaN, flags, reserved, a NULL window), NULL as the defaults");
+    /* The ranking: nearest first; the fraction 0.2 sends the second to half; full 2, half 1. */
+    BTBHGPUEffectVolumeCandidate candidates[5] = {
+        { 4.0f, 0.02f, 3u, 3u }, { 1.0f, 0.05f, 0u, 0u }, { 5.0f, 0.0f, 4u, 4u }, { 2.0f, 0.5f, 1u, 1u },
+        { 3.0f, 0.01f, 2u, 2u },
+    };
+    qsort(candidates, 5u, sizeof(candidates[0]), btbh_gpu_effect_volume_candidate_compare);
+    for (uint32_t index = 0u; index < 5u; ++index) {
+        CHECK(candidates[index].slot == index);
+    }
+    uint8_t tiers[5];
+    BTBHGPUSceneEffectVolumeBudget ranked = budget;
+    ranked.full_max = 2u;
+    ranked.half_max = 1u;
+    ranked.half_screen_fraction = 0.2f;
+    btbh_gpu_effect_volume_rank(&ranked, candidates, 5u, tiers);
+    CHECK(tiers[0] == BTBH_GPU_EFFECT_VOLUME_FULL && tiers[1] == BTBH_GPU_EFFECT_VOLUME_HALF &&
+        tiers[2] == BTBH_GPU_EFFECT_VOLUME_FULL && tiers[3] == BTBH_GPU_EFFECT_VOLUME_SKIPPED &&
+        tiers[4] == BTBH_GPU_EFFECT_VOLUME_SKIPPED);
+    ranked.half_max = UINT32_MAX;
+    btbh_gpu_effect_volume_rank(&ranked, candidates, 5u, tiers);
+    CHECK(tiers[3] == BTBH_GPU_EFFECT_VOLUME_HALF && tiers[4] == BTBH_GPU_EFFECT_VOLUME_HALF);
+    ranked.full_max = UINT32_MAX;
+    ranked.half_screen_fraction = 0.0f;
+    btbh_gpu_effect_volume_rank(&ranked, candidates, 5u, tiers);
+    for (uint32_t index = 0u; index < 5u; ++index) {
+        CHECK(tiers[index] == BTBH_GPU_EFFECT_VOLUME_FULL);
+    }
+    /* A tie in distance goes by order. */
+    BTBHGPUEffectVolumeCandidate tie[2] = { { 1.0f, 0.0f, 7u, 1u }, { 1.0f, 0.0f, 3u, 0u } };
+    qsort(tie, 2u, sizeof(tie[0]), btbh_gpu_effect_volume_candidate_compare);
+    CHECK(tie[0].order == 3u && tie[1].order == 7u);
+    pass("the ranking (nearest first, ties in order; the fraction, full_max, half_max, then skipped)");
+    /* A batch's refusals. */
+    BTBHGPUSceneGeometryBatch good = effect_batch(assets, BTBH_GPU_SCENE_EFFECT_VOLUME_WATERSPOUT, 1.0f, 0u, 1u);
+    good.surface_parameters0[2] = 1.0f;
+    CHECK(btbh_gpu_effect_volume_problem(&good) == NULL);
+    struct {
+        const char *needle;
+        int field;
+    } refusals[] = {
+        { "kind", 0 }, { "quality", 1 }, { "light floor", 2 }, { "light floor", 3 }, { "surface_parameters0[3]", 4 },
+        { "instance_buffer", 5 }, { "stencil", 6 }, { "stencil", 7 },
+    };
+    for (size_t index = 0u; index < sizeof(refusals) / sizeof(refusals[0]); ++index) {
+        BTBHGPUSceneGeometryBatch batch = good;
+        switch (refusals[index].field) {
+            case 0: batch.surface_parameters0[0] = 4.0f; break;
+            case 1: batch.surface_parameters0[1] = 0.1f; break;
+            case 2: batch.surface_parameters0[2] = 1.01f; break;
+            case 3: batch.surface_parameters0[2] = -0.01f; break;
+            case 4: batch.surface_parameters0[3] = 1.0f; break;
+            case 5: batch.instance_buffer = (BTBHGPUInstanceBuffer *)(uintptr_t)16u; break;
+            case 6: batch.stencil_reference = 1u; break;
+            default: batch.stencil_compare = BTBH_GPU_SCENE_DEPTH_LESS; break;
+        }
+        const char *problem = btbh_gpu_effect_volume_problem(&batch);
+        if (problem == NULL || strstr(problem, refusals[index].needle) == NULL) {
+            fprintf(stderr, "refusal %d: %s\n", refusals[index].field, problem != NULL ? problem : "(none)");
+            exit(1);
+        }
+    }
+    pass("a batch's refusals (kind, quality, the light floor outside 0..1, [3], an instance buffer, a stencil)");
+}
+
+/* What the GPU draws (into a 256 x 144 target). */
+static void check_frames(const Assets *assets) {
+    puts("the frames (256 x 144, into a target):");
+    BTBHGPUTextureReport texture_report;
+    memset(&texture_report, 0, sizeof(texture_report));
+    BTBHGPUTexture *target = btbh_gpu_window_render_target_create(assets->window, CHECK_WIDTH, CHECK_HEIGHT,
+        BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
+    CHECK(target != NULL);
+    static Scene scene;
+    static Scene plain;
+    const float aspect = (float)CHECK_WIDTH / (float)CHECK_HEIGHT;
+    close_scene(assets, &scene, BTBH_GPU_SCENE_EFFECT_VOLUME_INFERNO, shot_times[0], 4.2f, aspect, 1.0f);
+    plain = scene;
+    plain.batch_count -= 1u;
+    set_budget(assets, UINT32_MAX, UINT32_MAX, BTBH_GPU_SCENE_EFFECT_VOLUME_HALF_SCREEN_FRACTION_DEFAULT);
+    uint8_t *none = render_read(assets, target, &plain, "none");
+    expect_stats(assets, 0u, 0u, 0u, 0u, "a frame without effect volumes counts none");
+    uint8_t *half = render_read(assets, target, &scene, "half");
+    expect_stats(assets, 0u, 1u, 0u, 0u, "a close inferno draws at half resolution by the default budget");
+    set_budget(assets, UINT32_MAX, UINT32_MAX, 0.0f);
+    uint8_t *full = render_read(assets, target, &scene, "full");
+    expect_stats(assets, 1u, 0u, 0u, 0u, "at full resolution with the fraction 0");
+    const double added = mean_difference(full, none, CHECK_TEXELS);
+    const double apart = mean_difference(half, full, CHECK_TEXELS);
+    printf("  the effect adds %.2f levels a channel on average; half against full %.2f\n", added, apart);
+    CHECK(added > 4.0);
+    CHECK(apart < 0.25 * added);
+    pass("half resolution within a quarter of what the effect adds (aligned, not flipped or shifted)");
+    set_budget(assets, 0u, 0u, BTBH_GPU_SCENE_EFFECT_VOLUME_HALF_SCREEN_FRACTION_DEFAULT);
+    uint8_t *skipped = render_read(assets, target, &scene, "skipped");
+    expect_stats(assets, 0u, 0u, 1u, 0u, "a budget of none skips it");
+    CHECK(memcmp(skipped, none, (size_t)CHECK_TEXELS * 4u) == 0);
+    BTBHGPUSceneEffectVolumeBudget refused;
+    btbh_gpu_scene_effect_volume_budget_defaults(&refused);
+    refused.flags = 2u;
+    CHECK(btbh_gpu_window_scene_set_effect_volume_budget(assets->window, &refused, NULL) == BTBH_GPU_INVALID_ARGUMENT);
+    free(skipped);
+    skipped = render_read(assets, target, &scene, "skipped again");
+    expect_stats(assets, 0u, 0u, 1u, 0u, "a refused budget keeps the one it had");
+    CHECK(memcmp(skipped, none, (size_t)CHECK_TEXELS * 4u) == 0);
+    pass("skipped, the frame is the one without the effect, to the byte");
+    /* Behind the camera. */
+    set_budget(assets, UINT32_MAX, UINT32_MAX, BTBH_GPU_SCENE_EFFECT_VOLUME_HALF_SCREEN_FRACTION_DEFAULT);
+    static Scene behind;
+    behind = scene;
+    float *matrix = behind.instances[behind.batches[behind.batch_count - 1u].first_instance];
+    const float target_point[3] = { 0.0f, 0.75f, 0.0f };
+    for (int axis = 0; axis < 3; ++axis) {
+        matrix[12 + axis] = behind.camera.position[axis] + 3.0f * (behind.camera.position[axis] - target_point[axis]);
+    }
+    uint8_t *off = render_read(assets, target, &behind, "behind");
+    expect_stats(assets, 0u, 0u, 0u, 1u, "an effect behind the camera is off the screen");
+    CHECK(memcmp(off, none, (size_t)CHECK_TEXELS * 4u) == 0);
+    pass("off the screen, the frame is the one without the effect, to the byte");
+    /* Three instances of one batch: full, half, skipped (full 1, half 1, the fraction 0), against the two drawn. */
+    static Scene three;
+    memset(&three, 0, sizeof(three));
+    scene_light(&three, false);
+    const float middle[3] = { 0.0f, 0.0f, 0.0f };
+    three.camera = camera_at(middle, -60.0f, -45.0f, 45.0f, 21.0f, aspect);
+    city(assets, &three, 40.0f);
+    static Scene two;
+    two = three;
+    /* Along the view: near, middle and far (in the batch: middle, far, near). */
+    static const float spots[3][2] = { { 2.0f, 0.0f }, { -4.0f, 6.0f }, { 5.0f, -5.0f } };
+    for (int which = 0; which < 3; ++which) {
+        float centre[3];
+        float size[3];
+        effect_box(BTBH_GPU_SCENE_EFFECT_VOLUME_INFERNO, spots[which][0], 0.0f, spots[which][1], 2.4f, centre, size);
+        (void)add_box(&three, centre, size, white, 1.0f + (float)which);
+        if (which != 1) {
+            (void)add_box(&two, centre, size, white, 1.0f + (float)which);
+        }
+    }
+    three.batches[three.batch_count++] = effect_batch(assets, BTBH_GPU_SCENE_EFFECT_VOLUME_INFERNO, 1.0f,
+        three.instance_count - 3u, 3u);
+    two.batches[two.batch_count++] = effect_batch(assets, BTBH_GPU_SCENE_EFFECT_VOLUME_INFERNO, 1.0f,
+        two.instance_count - 2u, 2u);
+    set_budget(assets, 1u, 1u, 0.0f);
+    uint8_t *mixed = render_read(assets, target, &three, "three");
+    expect_stats(assets, 1u, 1u, 1u, 0u, "three instances of a batch: one full, one half, one skipped");
+    set_budget(assets, 1u, UINT32_MAX, 0.0f);
+    uint8_t *reference = render_read(assets, target, &two, "two");
+    expect_stats(assets, 1u, 1u, 0u, 0u, "the nearer two alone: one full, one half");
+    const double mixed_apart = mean_difference(mixed, reference, CHECK_TEXELS);
+    printf("  three against the nearer two: %.4f levels\n", mixed_apart);
+    CHECK(memcmp(mixed, reference, (size_t)CHECK_TEXELS * 4u) == 0);
+    pass("the farthest skipped, the nearest full, the middle half: the nearer two's frame, to the byte");
+    /* The light floor: a waterspout close up at night, floor 0 and 0.6. */
+    set_budget(assets, UINT32_MAX, UINT32_MAX, BTBH_GPU_SCENE_EFFECT_VOLUME_HALF_SCREEN_FRACTION_DEFAULT);
+    static Scene water;
+    close_scene(assets, &water, BTBH_GPU_SCENE_EFFECT_VOLUME_WATERSPOUT, 2.0f, 5.2f, aspect, 1.0f);
+    scene_light(&water, true);
+    uint8_t *dark = render_read(assets, target, &water, "floor 0");
+    water.batches[water.batch_count - 1u].surface_parameters0[2] = 0.6f;
+    uint8_t *lit = render_read(assets, target, &water, "floor 0.6");
+    printf("  the night frame's mean level: floor 0 %.2f, floor 0.6 %.2f\n", mean_level(dark, CHECK_TEXELS),
+        mean_level(lit, CHECK_TEXELS));
+    CHECK(mean_level(lit, CHECK_TEXELS) > mean_level(dark, CHECK_TEXELS) + 1.0);
+    pass("the light floor brightens a waterspout at night");
+    water.batches[water.batch_count - 1u].surface_parameters0[2] = 1.5f;
+    BTBHGPUSceneReport report;
+    const BTBHGPUResult result = render_scene(assets, target, &water, CHECK_WIDTH, CHECK_HEIGHT, &report);
+    CHECK(result == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, "light floor") != NULL &&
+        strstr(report.message, "EFFECT_VOLUME") != NULL);
+    pass("a present refuses a light floor past 1, naming it");
+    free(none);
+    free(half);
+    free(full);
+    free(skipped);
+    free(off);
+    free(mixed);
+    free(reference);
+    free(dark);
+    free(lit);
+    btbh_gpu_texture_destroy(target);
+}
+
+/* The window's frames: two views (present_views) and FSR 3. */
+static void check_window(BTBHGPUDevice *device) {
+    puts("the window (hidden):");
+    const uint32_t width = 2u * CHECK_HEIGHT;
+    const uint32_t height = CHECK_HEIGHT;
+    const BTBHGPUWindowDescriptor descriptor = {
+        .title = "BTBH effect volume smoke",
+        .width = (int)width,
+        .height = (int)height,
+        .hidden = 1,
+        .high_pixel_density = 0,
+    };
+    BTBHGPUWindowReport window_report;
+    memset(&window_report, 0, sizeof(window_report));
+    Assets assets;
+    memset(&assets, 0, sizeof(assets));
+    assets.window = btbh_gpu_window_create(&descriptor, &window_report);
+    CHECK(assets.window != NULL);
+    CHECK(btbh_gpu_window_claim(device, assets.window, &window_report) == BTBH_GPU_OK);
+    assets.cube = cube_mesh(assets.window);
+    assets.ground = ground_mesh(assets.window);
+    BTBHGPUTextureReport texture_report;
+    memset(&texture_report, 0, sizeof(texture_report));
+    BTBHGPUTexture *frame = btbh_gpu_window_render_target_create(assets.window, width, height,
+        BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
+    CHECK(frame != NULL);
+    static Scene scene;
+    close_scene(&assets, &scene, BTBH_GPU_SCENE_EFFECT_VOLUME_INFERNO, shot_times[0], 4.2f, 1.0f, 1.0f);
+    /* Two views, each a square half with the same camera (the right one shifted by half the width). */
+    BTBHGPUSceneView views[2];
+    memset(views, 0, sizeof(views));
+    for (int view = 0; view < 2; ++view) {
+        memcpy(views[view].view_projection, scene.camera.view_projection, sizeof(views[view].view_projection));
+        for (int column = 0; column < 4; ++column) {
+            views[view].view_projection[column * 4] *= 0.5f;
+            views[view].view_projection[column * 4] +=
+                (view == 0 ? -0.5f : 0.5f) * views[view].view_projection[column * 4 + 3];
+        }
+        memcpy(views[view].right, scene.camera.right, sizeof(views[view].right));
+        memcpy(views[view].up, scene.camera.up, sizeof(views[view].up));
+        memcpy(views[view].position, scene.camera.position, sizeof(views[view].position));
+    }
+    views[0].clip[0] = -1.0f;
+    views[0].clip[2] = (float)height;
+    views[1].clip[0] = 1.0f;
+    views[1].clip[2] = -(float)height;
+    uint8_t *pictures[2];
+    for (int effects = 0; effects < 2; ++effects) {
+        BTBHGPUSceneReport report;
+        memset(&report, 0, sizeof(report));
+        BTBHGPUSceneViewReport view_reports[2];
+        const BTBHGPUResult result = btbh_gpu_window_scene_present_views(assets.window,
+            shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+            shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+            shader_paths[8], shader_paths[9], shader_paths[10],
+            SMOKE_SHADER_FORMAT, width, height, views, 2u, &scene.lighting, &scene.post,
+            &scene.instances[0][0], scene.instance_count, scene.instance_count, scene.batches, NULL, NULL,
+            scene.batch_count - (effects == 0 ? 1u : 0u), 0u, 0u, 0u, 255u, view_reports, &report);
+        if (result != BTBH_GPU_OK) {
+            fprintf(stderr, "views: %s\n", report.message);
+        }
+        CHECK(result == BTBH_GPU_OK);
+        BTBHGPUTextureReport copied;
+        memset(&copied, 0, sizeof(copied));
+        CHECK(btbh_gpu_window_copy_pending_scene_texture(assets.window, frame, &copied) == BTBH_GPU_OK);
+        pictures[effects] = read_texture(assets.window, frame);
+    }
+    expect_stats(&assets, 0u, 1u, 0u, 0u, "two views: the instance counted once, at half resolution");
+    double halves = 0.0;
+    double added = 0.0;
+    for (uint32_t row = 0u; row < height; ++row) {
+        /* (Two columns by each edge of a half left out: the composite's bilinear tap there reaches the other view's
+           half texels.) */
+        for (uint32_t column = 2u; column + 2u < height; ++column) {
+            const uint8_t *left = &pictures[1][((size_t)row * width + column) * 4u];
+            const uint8_t *right = &pictures[1][((size_t)row * width + height + column) * 4u];
+            const uint8_t *right_plain = &pictures[0][((size_t)row * width + height + column) * 4u];
+            for (uint32_t channel = 0u; channel < 3u; ++channel) {
+                halves += fabs((double)left[channel] - (double)right[channel]);
+                added += fabs((double)right[channel] - (double)right_plain[channel]);
+            }
+        }
+    }
+    const double samples = 3.0 * (double)height * (double)(height - 4u);
+    printf("  the halves apart %.3f levels; the effect adds %.2f\n", halves / samples, added / samples);
+    CHECK(added / samples > 4.0);
+    CHECK(halves / samples < 0.5);
+    pass("two views: each half lays its own view's half-resolution effect, the halves alike");
+    free(pictures[0]);
+    free(pictures[1]);
+    btbh_gpu_texture_destroy(frame);
+    /* FSR 3: eight still frames of a square close inferno, the window's frame. */
+    frame = btbh_gpu_window_render_target_create(assets.window, width, height, BTBH_GPU_TEXTURE_FILTER_LINEAR,
+        &texture_report);
+    CHECK(frame != NULL);
+    close_scene(&assets, &scene, BTBH_GPU_SCENE_EFFECT_VOLUME_INFERNO, shot_times[0], 4.2f, (float)width / (float)height,
+        1.0f);
+    BTBHGPUScenePost *post = &scene.post;
+    post->upscale_mode = (uint8_t)BTBH_GPU_SCENE_UPSCALE_FSR3;
+    post->temporal_camera_near = 0.3f;
+    post->temporal_camera_far = 120.0f;
+    post->temporal_vertical_fov = 45.0f * PI_F / 180.0f;
+    post->temporal_frame_seconds = 1.0f / 60.0f;
+    post->temporal_meters_per_unit = 1.0f;
+    post->temporal_reactive_scale = 1.0f;
+    for (int effects = 0; effects < 2; ++effects) {
+        for (uint32_t index = 0u; index < 8u; ++index) {
+            BTBHGPUSceneReport report;
+            memset(&report, 0, sizeof(report));
+            const BTBHGPUResult result = smoke_present_instances(assets.window,
+                shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+                shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+                shader_paths[8], shader_paths[9], shader_paths[10],
+                SMOKE_SHADER_FORMAT, width, height,
+                scene.camera.view_projection, scene.camera.right, scene.camera.up, scene.camera.position,
+                &scene.lighting, &scene.post, &scene.instances[0][0], scene.instance_count, scene.instance_count,
+                scene.batches, scene.batch_count - (effects == 0 ? 1u : 0u), 0u, 0u, 0u, 255u, &report);
+            if (result != BTBH_GPU_OK) {
+                fprintf(stderr, "FSR 3: %s\n", report.message);
+            }
+            CHECK(result == BTBH_GPU_OK);
+            BTBHGPUTextureReport copied;
+            memset(&copied, 0, sizeof(copied));
+            CHECK(btbh_gpu_window_copy_pending_scene_texture(assets.window, frame, &copied) == BTBH_GPU_OK);
+        }
+        pictures[effects] = read_texture(assets.window, frame);
+    }
+    expect_stats(&assets, 0u, 1u, 0u, 0u, "FSR 3: the close inferno at half resolution");
+    const double fsr_added = mean_difference(pictures[1], pictures[0], width * height);
+    printf("  FSR 3: the effect adds %.2f levels a channel on average\n", fsr_added);
+    CHECK(fsr_added > 4.0);
+    pass("FSR 3 draws it (the composite with the reactive mask)");
+    free(pictures[0]);
+    free(pictures[1]);
+    btbh_gpu_texture_destroy(frame);
+    btbh_gpu_custom_mesh_destroy(assets.cube);
+    btbh_gpu_custom_mesh_destroy(assets.ground);
+    btbh_gpu_window_destroy(assets.window);
 }
 
 /* ------------------------------------------------------------------------------------------------- main */
 
 int main(int argc, char **argv) {
     (void)setvbuf(stdout, NULL, _IONBF, 0);
-    if (argc < 2) {
-        fprintf(stderr, "usage: btbh_gpu_effect_volume_pilot <folder> [shots|bench|all]\n");
-        return 2;
-    }
-    const char *folder = argv[1];
+    const char *folder = argc > 1 ? argv[1] : NULL;
     const char *mode = argc > 2 ? argv[2] : "all";
     for (int index = 0; index < 11; ++index) {
         (void)snprintf(shader_paths[index], sizeof(shader_paths[index]), "%s/%s%s", BTBH_GPU_SMOKE_SHADER_DIR,
-            shader_names[index], PILOT_SHADER_EXTENSION);
+            shader_names[index], SMOKE_SHADER_EXTENSION);
+        FILE *file = fopen(shader_paths[index], "rb");
+        if (file == NULL) {
+            fprintf(stderr, "skipped: no shader %s\n", shader_paths[index]);
+            return 77;
+        }
+        fclose(file);
     }
     (void)SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
     const BTBHGPUDeviceDescriptor device_descriptor = {
-        .backend = PILOT_BACKEND,
+        .backend = SMOKE_BACKEND,
         .required_features = BTBH_GPU_REQUIRED_FEATURES,
-        .debug_mode = 0u,
+        /* (The checks with the validation layers; the shots and the bench without.) */
+        .debug_mode = folder == NULL ? 1u : 0u,
     };
     BTBHGPUDeviceReport device_report;
     memset(&device_report, 0, sizeof(device_report));
     BTBHGPUDevice *device = btbh_gpu_device_create(&device_descriptor, &device_report);
     if (device == NULL) {
-        fprintf(stderr, "no device (%s)\n", device_report.message);
-        return 1;
+        fprintf(stderr, "skipped: no device (%s)\n", device_report.message);
+        return 77;
     }
     const BTBHGPUWindowDescriptor descriptor = {
-        .title = "BTBH effect volume pilot",
+        .title = "BTBH effect volume smoke",
         .width = 320,
         .height = 180,
         .hidden = 1,
@@ -851,15 +1366,24 @@ int main(int argc, char **argv) {
     CHECK(btbh_gpu_window_claim(device, assets.window, &window_report) == BTBH_GPU_OK);
     assets.cube = cube_mesh(assets.window);
     assets.ground = ground_mesh(assets.window);
-    if (strcmp(mode, "shots") == 0 || strcmp(mode, "all") == 0) {
-        shots(&assets, folder);
-    }
-    if (strcmp(mode, "bench") == 0 || strcmp(mode, "all") == 0) {
-        bench(&assets, folder);
+    if (folder == NULL) {
+        check_rules(&assets);
+        check_frames(&assets);
+    } else {
+        if (strcmp(mode, "shots") == 0 || strcmp(mode, "all") == 0) {
+            shots(&assets, folder);
+        }
+        if (strcmp(mode, "bench") == 0 || strcmp(mode, "all") == 0) {
+            bench(&assets, folder);
+        }
     }
     btbh_gpu_custom_mesh_destroy(assets.cube);
     btbh_gpu_custom_mesh_destroy(assets.ground);
     btbh_gpu_window_destroy(assets.window);
+    if (folder == NULL) {
+        check_window(device);
+        printf("btbh_gpu_effect_volume_smoke: %d checks passed\n", checks);
+    }
     btbh_gpu_device_destroy(device);
     return 0;
 }

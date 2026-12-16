@@ -1,7 +1,7 @@
 #ifndef SFX_WATERSPOUT_HLSLI
 #define SFX_WATERSPOUT_HLSLI
 
-// Effect volume (pilot): Waterspout, "a narrow tide twists into a hollow funnel, throwing off rings of bright foam and
+// Effect volume (RFC 0038, since 0.47.0): Waterspout, "a narrow tide twists into a hollow funnel, throwing off rings of bright foam and
 // spray".
 //
 // Ported from https://github.com/octopus7/rustlab, sfxlab/effects/waterspout/effect.wgsl.

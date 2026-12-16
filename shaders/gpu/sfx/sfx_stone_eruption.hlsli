@@ -1,7 +1,7 @@
 #ifndef SFX_STONE_ERUPTION_HLSLI
 #define SFX_STONE_ERUPTION_HLSLI
 
-// Effect volume (pilot): Stone Eruption, slanted basalt columns thrust out of a glowing fissure, with flying shards,
+// Effect volume (RFC 0038, since 0.47.0): Stone Eruption, slanted basalt columns thrust out of a glowing fissure, with flying shards,
 // dust and incandescent fragments.
 //
 // Ported from https://github.com/octopus7/rustlab, sfxlab/effects/stone-eruption/effect.wgsl.

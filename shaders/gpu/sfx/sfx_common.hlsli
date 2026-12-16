@@ -1,7 +1,7 @@
 #ifndef SFX_COMMON_HLSLI
 #define SFX_COMMON_HLSLI
 
-// Effect volumes (pilot): the shared helpers of rustlab's SFX Lab, ported from WGSL by hand.
+// Effect volumes (RFC 0038, since 0.47.0): the shared helpers of rustlab's SFX Lab, ported from WGSL by hand.
 //
 // Ported from https://github.com/octopus7/rustlab, sfxlab/src/common.wgsl and sfxlab/src/light.wgsl.
 // Copyright (c) 2026 octopus7. MIT License; the full notice is in THIRD_PARTY_NOTICES.md at the repository's root.
@@ -18,11 +18,14 @@ static const float sfx_tau = 6.28318530718f;
 static float3 sfx_sun_direction = float3(-0.45f, 0.72f, 0.59f);
 static float3 sfx_sun_colour = float3(1.0f, 1.0f, 1.0f);
 static float3 sfx_ambient_colour = float3(0.3f, 0.3f, 0.3f);
+// The least light a lit part takes, as a fraction of its own colour (the batch's surface_parameters0.z, 0..1), so that
+// stone, water and jelly read at night.
+static float sfx_light_floor = 0.0f;
 
 // A lit part's light for a normal n: the sun on it plus the ambient (1 at a clear noon's sun facing it).
 float3 sfx_lit(float3 n)
 {
-    return sfx_sun_colour * max(dot(n, sfx_sun_direction), 0.0f) + sfx_ambient_colour;
+    return max(sfx_sun_colour * max(dot(n, sfx_sun_direction), 0.0f) + sfx_ambient_colour, sfx_light_floor);
 }
 
 float3 sfx_studio(float3 rd)

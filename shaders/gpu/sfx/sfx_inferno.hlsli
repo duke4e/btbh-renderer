@@ -1,7 +1,7 @@
 #ifndef SFX_INFERNO_HLSLI
 #define SFX_INFERNO_HLSLI
 
-// Effect volume (pilot): Inferno, "a storm of fire rises from the cracked ember bed".
+// Effect volume (RFC 0038, since 0.47.0): Inferno, "a storm of fire rises from the cracked ember bed".
 //
 // Ported from https://github.com/octopus7/rustlab, sfxlab/effects/inferno/effect.wgsl.
 // Copyright (c) 2026 octopus7. MIT License; the full notice is in THIRD_PARTY_NOTICES.md at the repository's root.

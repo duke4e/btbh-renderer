@@ -1,4 +1,4 @@
-// Effect volumes (pilot, BTBH_GPU_SCENE_SURFACE_EFFECT_VOLUME): the proxy box's vertex shader, with the
+// Effect volumes (RFC 0038, since 0.47.0; BTBH_GPU_SCENE_SURFACE_EFFECT_VOLUME): the proxy box's vertex shader, with the
 // production_effect_volume_*.frag files.
 //
 // The batch's mesh spans -0.5..0.5 on each axis (a unit cube); its instance's matrix places it in the world. The box maps
@@ -60,7 +60,8 @@ struct VertexOutput
     nointerpolation float4 row_z : TEXCOORD2;
     // The instance's colour times the material's: rgb the tint (linear, may exceed 1), a the opacity.
     nointerpolation float4 tint : TEXCOORD3;
-    // x the effect's clock (custom x, seconds), y the quality (surface_parameters0.y; 0 as 1).
+    // x the effect's clock (custom x, seconds), y the quality (surface_parameters0.y; 0 as 1), z the light floor
+    // (surface_parameters0.z, 0..1).
     nointerpolation float4 params : TEXCOORD4;
     // The sun's direction in the stage (toward it, unit) and its light; the ambient light (both / pi).
     nointerpolation float4 sun_stage : TEXCOORD5;
@@ -108,7 +109,8 @@ VertexOutput main(VertexInput input, uint instance_id : SV_InstanceID)
     output.row_z = float4(rz, centre.z - dot(rz, bent_origin));
 
     output.tint = instance.color * material_color;
-    output.params = float4(instance.custom.x, surface_parameters0.y > 0.0f ? surface_parameters0.y : 1.0f, 0.0f, 0.0f);
+    output.params = float4(instance.custom.x, surface_parameters0.y > 0.0f ? surface_parameters0.y : 1.0f,
+        surface_parameters0.z, 0.0f);
     const float3 to_sun = -directional_direction_energy.xyz;
     const float3 sun_in_stage = float3(dot(rx, to_sun), dot(ry, to_sun), dot(rz, to_sun));
     const float sun_length = length(sun_in_stage);

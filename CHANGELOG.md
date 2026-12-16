@@ -6,6 +6,33 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- **Effect volumes** (RFC 0038, `BTBH_GPU_SCENE_SURFACE_EFFECT_VOLUME` = 14, `BTBHGPUSceneEffectVolumeKind`,
+  `BTBH_GPU_SCENE_HAS_EFFECT_VOLUMES`), for Be The Bullet Hell v2's set pieces (burning buildings, the Worm's cave-in,
+  the Tide's water column, the Goo's splash): a unit-cube box whose back faces raymarch one of four effects ported
+  from rustlab's SFX Lab (MIT, `THIRD_PARTY_NOTICES.md`): inferno, stone-eruption, waterspout, slime-splash. Each ray
+  stops at the scene's surface (the soft fade's distance pass); the effect blends premultiplied in the transparent
+  pass, in the batches' order.
+  - The batch: `surface_parameters0` the kind, the quality (the march's steps, 0.25..2) and a light floor (0..1: the
+    lit parts take at least that much of their own colour, so the waterspout reads at night). Each instance: its
+    matrix places the box (mapped onto the kind's stage, listed with the kinds), custom x the effect's clock in
+    seconds, colour rgb a tint, colour a the opacity.
+  - The budget (`btbh_gpu_window_scene_set_effect_volume_budget`, `btbh_gpu_scene_effect_volume_budget_defaults`):
+    every frame, on the CPU, each instance is ranked nearest first; one whose box covers `half_screen_fraction` of the
+    frame or more (15% by default) draws at half resolution, the first `full_max` others at full, then up to
+    `half_max` at half, the rest skipped; off-screen ones aren't drawn. Half resolution is a half-size pass before the
+    transparent pass and one composite a view (`production_effect_volume_composite.frag` with
+    `production_post_view.vert`), with the reactive mask under FSR 3 and the phone TAAU. A close inferno drops from
+    5.6 ms to 1.6 ms (RTX 3070 Ti, 1080p). `btbh_gpu_window_scene_effect_volume_stats` reports what the last frame
+    did.
+  - It lights nothing, casts and takes no shadow, takes no fog or lit volumes, and writes no motion vectors (the
+    reactive mask covers it). Refused with anything it can't honour: an instance buffer, a stencil, a skinned mesh,
+    another blend, depth compare or cull, a height lift, a world detail, instance flags or `flags2`.
+  - Six new shaders (`production_effect_volume.vert`, one fragment file per kind and the composite); every other file
+    is 0.46.0's. A host that draws no effect volume opens none of them, and its frames are 0.46.0's to the byte.
+  - `btbh_gpu_effect_volume_smoke` (CTest): the budget's rules, the refusals, half against full, skipped and
+    off-screen frames to the byte, a batch's instances split across the tiers, the light floor, two views and FSR 3.
+    With a folder it renders v2-camera shots and the cost bench (RFC 0038's table).
+
 ## [0.46.0] — 2026-12-14
 
 0.46.0: host-set bone transforms on an animation pose, for Be The Bullet Hell v2's Worm. Its spring-chain body is bent

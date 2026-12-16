@@ -1,7 +1,7 @@
 #ifndef SFX_SLIME_SPLASH_HLSLI
 #define SFX_SLIME_SPLASH_HLSLI
 
-// Effect volume (pilot): Slime Splash, "a glob of poisonous jelly falls into a puddle, lifting a ragged crown and a
+// Effect volume (RFC 0038, since 0.47.0): Slime Splash, "a glob of poisonous jelly falls into a puddle, lifting a ragged crown and a
 // springing column of slime".
 //
 // Ported from https://github.com/octopus7/rustlab, sfxlab/effects/slime-splash/effect.wgsl.

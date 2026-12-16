@@ -1,7 +1,7 @@
 #ifndef PRODUCTION_EFFECT_VOLUME_STAGE_HLSLI
 #define PRODUCTION_EFFECT_VOLUME_STAGE_HLSLI
 
-// Effect volumes (pilot): each effect's stage, the box its proxy maps to (the effect's own units; the originals' stage
+// Effect volumes (RFC 0038, since 0.47.0): each effect's stage, the box its proxy maps to (the effect's own units; the originals' stage
 // is about 1 across, the floor at y = 0), by BTBHGPUSceneEffectVolumeKind (surface_parameters0.x). The vertex shader
 // reads it by the batch's kind, each fragment file by its own (SFX_EFFECT_KIND). The host's box keeps these
 // proportions to draw an effect undistorted (btbh_gpu.h lists them).

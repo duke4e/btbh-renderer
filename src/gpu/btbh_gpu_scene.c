@@ -1053,11 +1053,35 @@ struct BTBHGPUSceneRuntime {
        scene_color_sampler (the runtime's clamped, linear sampler) at mip 0, never through its own. */
     BTBHGPUSceneFxPipelines *fx_pipelines[2];
     BTBHGPUTexture *fx_grey_ramp;
-    /* PILOT (effect volumes): each kind's pipelines (the FX sets' shape, only [0][0][0] used), NULL until a batch of it
-       (or a prewarm) made them; the noise lattice (64^3 R8) and its linear, repeating sampler, made with the first. */
+    /* RFC 0038 (0.47.0, effect volumes): each kind's pipelines (the FX sets' shape, only [0][0][0] used), NULL until a
+       batch of it (or a prewarm) made them; the noise lattice (64^3 R8) and its linear, repeating sampler, made with the
+       first. */
     BTBHGPUSceneFxPipelines *effect_volume_pipelines[BTBH_GPU_SCENE_EFFECT_VOLUME_COUNT];
     SDL_GPUTexture *effect_volume_noise;
     SDL_GPUSampler *effect_volume_noise_sampler;
+    /* The half resolution: each kind's pipeline into the half target (made with its kind's), the composite's
+       ([temporal]: with the reactive mask), the half target (the scene colour format, half the render size rounded up;
+       made by the first frame with a half-resolution instance, remade when that size changes) and its linear, clamped
+       sampler. */
+    SDL_GPUGraphicsPipeline *effect_volume_half_pipelines[BTBH_GPU_SCENE_EFFECT_VOLUME_COUNT];
+    SDL_GPUGraphicsPipeline *effect_volume_composite_pipelines[2];
+    SDL_GPUTexture *effect_volume_half_target;
+    uint32_t effect_volume_half_width;
+    uint32_t effect_volume_half_height;
+    SDL_GPUSampler *effect_volume_half_sampler;
+    /* The frame's tiers (btbh_gpu_scene_effect_volume_tiers): an effect volume batch's instances' from
+       effect_volume_tiers[effect_volume_tier_base[batch]] (UINT32_MAX for a batch not weighed), the ranking's scratch,
+       how many draw at half resolution, the composite's reactive scale; ready once this frame's are in, and the half
+       pass ran this frame. */
+    uint32_t *effect_volume_tier_base;
+    uint32_t effect_volume_tier_base_capacity;
+    uint8_t *effect_volume_tiers;
+    BTBHGPUEffectVolumeCandidate *effect_volume_candidates;
+    uint32_t effect_volume_tier_capacity;
+    uint32_t effect_volume_half_count;
+    float effect_volume_half_reactive;
+    bool effect_volume_tiers_ready;
+    bool effect_volume_half_ready;
     /* RFC 0016: NULL until a flagged batch made them. */
     BTBHGPUScenePrepassPipelines *prepass_pipelines;
     /* RFC 0022: NULL until a lean frame or prewarm made one; since 0.36.0 (RFC 0032) [0 the plain lean files, 1 their
@@ -4404,7 +4428,7 @@ static bool btbh_gpu_scene_batches_have_soft_fade(
     const bool soft_files = !(runtime->soft_fade_missing[0] && runtime->soft_fade_missing[1]);
     for (uint32_t index = 0u; index < batch_count; ++index) {
         const BTBHGPUSceneGeometryBatch *batch = &batches[index];
-        /* PILOT: an effect volume's rays stop at the scene's distance. */
+        /* RFC 0038 (0.47.0): an effect volume's rays stop at the scene's distance. */
         if (btbh_gpu_effect_volume(batch) && (scene_visibility == NULL || scene_visibility[index] != 0u)) {
             return true;
         }
@@ -6912,7 +6936,7 @@ static bool btbh_gpu_scene_ensure_fx_pipeline(
     );
 }
 
-/* PILOT (effect volumes): a kind's slot (NULL until its sets are made): indexed as an FX card's (the static vertex
+/* RFC 0038 (0.47.0, effect volumes): a kind's slot (NULL until its sets are made): indexed as an FX card's (the static vertex
    shader, no volumes, the soft fade's layout), within by the transparent pass's targets. */
 static SDL_GPUGraphicsPipeline **btbh_gpu_scene_effect_volume_slot(
     BTBHGPUSceneRuntime *runtime,
@@ -6929,7 +6953,7 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_effect_volume_slot(
         [(uint32_t)batch->cull_mode][(uint32_t)stencil_variant];
 }
 
-/* PILOT (effect volumes): the noise lattice the effects sample (btbh_gpu_effect_volume_noise_bytes), made once. */
+/* RFC 0038 (0.47.0, effect volumes): the noise lattice the effects sample (btbh_gpu_effect_volume_noise_bytes), made once. */
 static bool btbh_gpu_scene_effect_volume_noise(BTBHGPUWindow *window, BTBHGPUSceneReport *report) {
     BTBHGPUSceneRuntime *runtime = window->scene_runtime;
     if (runtime->effect_volume_noise != NULL && runtime->effect_volume_noise_sampler != NULL) {
@@ -7006,7 +7030,160 @@ static bool btbh_gpu_scene_effect_volume_noise(BTBHGPUWindow *window, BTBHGPUSce
     return true;
 }
 
-/* PILOT (effect volumes): a kind's pipeline, made where missing: production_effect_volume.vert beside the static
+/* RFC 0038 (0.47.0): an effect volume kind's half-resolution pipeline, made where missing: the kind's files (its
+   pipeline's) into the half target alone, the scene colour format blended premultiplied (the colour and the coverage),
+   no depth or stencil target, the box's back faces. */
+static bool btbh_gpu_scene_ensure_effect_volume_half_pipeline(
+    BTBHGPUWindow *window,
+    const char *effect_vertex_path,
+    const char *effect_path,
+    BTBHGPUShaderFormat project_format,
+    uint32_t kind,
+    BTBHGPUSceneReport *report
+) {
+    BTBHGPUSceneRuntime *runtime = window->scene_runtime;
+    if (runtime->effect_volume_half_pipelines[kind] != NULL) {
+        return true;
+    }
+    SDL_GPUDevice *device = window->device->gpu;
+    const SDL_GPUShaderFormat format = btbh_gpu_scene_shader_format(project_format);
+    const char *entrypoint = project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "main0" : "main";
+    SDL_GPUShader *vertex_shader = btbh_gpu_scene_load_shader(device, effect_vertex_path, entrypoint, format,
+        SDL_GPU_SHADERSTAGE_VERTEX, 2u, 0u, 1u, report);
+    if (vertex_shader == NULL) {
+        return false;
+    }
+    SDL_GPUShader *fragment_shader = btbh_gpu_scene_load_shader(device, effect_path, entrypoint, format,
+        SDL_GPU_SHADERSTAGE_FRAGMENT, 0u, 4u, 3u, report);
+    if (fragment_shader == NULL) {
+        SDL_ReleaseGPUShader(device, vertex_shader);
+        return false;
+    }
+    SDL_GPUColorTargetDescription color_target;
+    SDL_GPUVertexBufferDescription vertex_buffer;
+    SDL_GPUVertexAttribute attributes[6];
+    SDL_GPUGraphicsPipelineCreateInfo info;
+    SDL_zero(color_target);
+    SDL_zero(vertex_buffer);
+    SDL_zeroa(attributes);
+    SDL_zero(info);
+    color_target.format = runtime->scene_color_format;
+    btbh_gpu_scene_resolve_blend_state(BTBH_GPU_SCENE_BLEND_PREMULTIPLIED_ALPHA, true, &color_target.blend_state);
+    color_target.blend_state.color_write_mask = 0x0fu;
+    /* (btbh_gpu_scene_create_model_pipeline's static vertex input, attribute for attribute.) */
+    vertex_buffer.slot = 0u;
+    vertex_buffer.pitch = BTBH_GPU_MODEL_VERTEX_STRIDE;
+    vertex_buffer.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+    attributes[0].location = 0u;
+    attributes[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
+    attributes[0].offset = 0u;
+    attributes[1].location = 1u;
+    attributes[1].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+    attributes[1].offset = BTBH_GPU_MODEL_COLOR_OFFSET;
+    attributes[2].location = 2u;
+    attributes[2].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
+    attributes[2].offset = 24u;
+    attributes[3].location = 3u;
+    attributes[3].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
+    attributes[3].offset = BTBH_GPU_MODEL_NORMAL_OFFSET;
+    attributes[4].location = 4u;
+    attributes[4].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+    attributes[4].offset = BTBH_GPU_MODEL_TANGENT_OFFSET;
+    attributes[5].location = 5u;
+    attributes[5].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT;
+    attributes[5].offset = BTBH_GPU_MODEL_JOINTS_OFFSET;
+    info.vertex_shader = vertex_shader;
+    info.fragment_shader = fragment_shader;
+    info.vertex_input_state.vertex_buffer_descriptions = &vertex_buffer;
+    info.vertex_input_state.num_vertex_buffers = 1u;
+    info.vertex_input_state.vertex_attributes = attributes;
+    info.vertex_input_state.num_vertex_attributes = 6u;
+    info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    info.rasterizer_state.cull_mode = btbh_gpu_scene_cull_mode(BTBH_GPU_SCENE_CULL_FRONT);
+    info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_CLOCKWISE;
+    info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    info.target_info.color_target_descriptions = &color_target;
+    info.target_info.num_color_targets = 1u;
+    runtime->effect_volume_half_pipelines[kind] = btbh_gpu_create_graphics_pipeline(device, &info);
+    SDL_ReleaseGPUShader(device, fragment_shader);
+    SDL_ReleaseGPUShader(device, vertex_shader);
+    if (runtime->effect_volume_half_pipelines[kind] == NULL) {
+        btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+        return false;
+    }
+    return true;
+}
+
+/* RFC 0038 (0.47.0): the composite's pipeline, made where missing: production_post_view.vert's triangle (clipped to a
+   view's half) and production_effect_volume_composite.frag into the transparent pass's targets (with the reactive mask,
+   max, when temporal), blended premultiplied, no depth test. */
+static bool btbh_gpu_scene_ensure_effect_volume_composite_pipeline(
+    BTBHGPUWindow *window,
+    const char *view_vertex_path,
+    const char *composite_path,
+    BTBHGPUShaderFormat project_format,
+    bool temporal,
+    BTBHGPUSceneReport *report
+) {
+    BTBHGPUSceneRuntime *runtime = window->scene_runtime;
+    SDL_GPUGraphicsPipeline **pipeline = &runtime->effect_volume_composite_pipelines[temporal ? 1u : 0u];
+    if (*pipeline != NULL) {
+        return true;
+    }
+    SDL_GPUDevice *device = window->device->gpu;
+    const SDL_GPUShaderFormat format = btbh_gpu_scene_shader_format(project_format);
+    const char *entrypoint = project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "main0" : "main";
+    SDL_GPUShader *vertex_shader = btbh_gpu_scene_load_shader(device, view_vertex_path, entrypoint, format,
+        SDL_GPU_SHADERSTAGE_VERTEX, 0u, 0u, 1u, report);
+    if (vertex_shader == NULL) {
+        return false;
+    }
+    SDL_GPUShader *fragment_shader = btbh_gpu_scene_load_shader(device, composite_path, entrypoint, format,
+        SDL_GPU_SHADERSTAGE_FRAGMENT, 0u, 1u, 1u, report);
+    if (fragment_shader == NULL) {
+        SDL_ReleaseGPUShader(device, vertex_shader);
+        return false;
+    }
+    SDL_GPUColorTargetDescription targets[2];
+    SDL_zeroa(targets);
+    targets[0].format = runtime->scene_color_format;
+    btbh_gpu_scene_resolve_blend_state(BTBH_GPU_SCENE_BLEND_PREMULTIPLIED_ALPHA, true, &targets[0].blend_state);
+    targets[0].blend_state.color_write_mask = 0x0fu;
+    /* (The reactive mask keeps the strongest effect drawn over each pixel, as a transparent batch's.) */
+    targets[1].format = SDL_GPU_TEXTUREFORMAT_R8_UNORM;
+    targets[1].blend_state.enable_blend = true;
+    targets[1].blend_state.color_blend_op = SDL_GPU_BLENDOP_MAX;
+    targets[1].blend_state.alpha_blend_op = SDL_GPU_BLENDOP_MAX;
+    targets[1].blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    targets[1].blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    targets[1].blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    targets[1].blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    targets[1].blend_state.color_write_mask = 0x01u;
+    SDL_GPUGraphicsPipelineCreateInfo info;
+    SDL_zero(info);
+    info.vertex_shader = vertex_shader;
+    info.fragment_shader = fragment_shader;
+    info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+    info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    info.target_info.color_target_descriptions = targets;
+    info.target_info.num_color_targets = temporal ? 2u : 1u;
+    info.target_info.depth_stencil_format = runtime->depth_format;
+    info.target_info.has_depth_stencil_target = true;
+    *pipeline = btbh_gpu_create_graphics_pipeline(device, &info);
+    SDL_ReleaseGPUShader(device, fragment_shader);
+    SDL_ReleaseGPUShader(device, vertex_shader);
+    if (*pipeline == NULL) {
+        btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+        return false;
+    }
+    return true;
+}
+
+/* RFC 0038 (0.47.0, effect volumes): a kind's pipeline, made where missing: production_effect_volume.vert beside the static
    vertex shader and production_effect_volume_<kind>.frag beside the fast unlit shader the frame's variant picks, the
    transparent pass's targets, the FX card's soft layout (4 samplers, 3 blocks). A missing file fails the call. */
 static bool btbh_gpu_scene_ensure_effect_volume_pipeline(
@@ -7014,6 +7191,8 @@ static bool btbh_gpu_scene_ensure_effect_volume_pipeline(
     const char *vertex_shader_path,
     const char *fragment_shader_path,
     const char *unshadowed_fragment_shader_path,
+    /* RFC 0038 (0.47.0): the call's; production_post_view.vert beside it draws the composite. */
+    const char *post_vertex_shader_path,
     BTBHGPUShaderFormat project_format,
     bool temporal,
     bool radiance_cascades_active,
@@ -7032,7 +7211,8 @@ static bool btbh_gpu_scene_ensure_effect_volume_pipeline(
         return false;
     }
     SDL_GPUGraphicsPipeline **slot = btbh_gpu_scene_effect_volume_slot(runtime, temporal, batch, stencil_variant);
-    if (slot != NULL && *slot != NULL) {
+    if (slot != NULL && *slot != NULL && runtime->effect_volume_half_pipelines[btbh_gpu_effect_volume_kind(batch)] != NULL &&
+        runtime->effect_volume_composite_pipelines[temporal ? 1u : 0u] != NULL) {
         return true;
     }
     char variant_path[BTBH_GPU_SCENE_PATH_CAPACITY];
@@ -7062,10 +7242,36 @@ static bool btbh_gpu_scene_ensure_effect_volume_pipeline(
         btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "An effect volume's shader path is too long");
         return false;
     }
-    if (!SDL_GetPathInfo(effect_path, NULL) || !SDL_GetPathInfo(effect_vertex_path, NULL)) {
-        btbh_gpu_scene_file_error(report, "An effect volume's shader", "is missing (build the pilot's shaders)",
-            SDL_GetPathInfo(effect_path, NULL) ? effect_vertex_path : effect_path);
+    /* RFC 0038 (0.47.0): the composite's files: production_effect_volume_composite.frag beside the kind's,
+       production_post_view.vert beside the post vertex shader. */
+    char composite_filename[64];
+    (void)snprintf(composite_filename, sizeof(composite_filename), "production_effect_volume_composite.frag.%s",
+        extension);
+    char composite_path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    char view_vertex_filename[64];
+    (void)snprintf(view_vertex_filename, sizeof(view_vertex_filename), "production_post_view.vert.%s", extension);
+    char view_vertex_path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    if (!btbh_gpu_scene_sibling_path(variant_path, composite_filename, composite_path) ||
+        !btbh_gpu_scene_sibling_path(post_vertex_shader_path, view_vertex_filename, view_vertex_path)) {
+        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "An effect volume's shader path is too long");
         return false;
+    }
+    const char *const needed[4] = {effect_path, effect_vertex_path, composite_path, view_vertex_path};
+    for (uint32_t file = 0u; file < 4u; ++file) {
+        if (!SDL_GetPathInfo(needed[file], NULL)) {
+            btbh_gpu_scene_file_error(report, "An effect volume's shader", "is missing (build this release's shaders)",
+                needed[file]);
+            return false;
+        }
+    }
+    if (!btbh_gpu_scene_ensure_effect_volume_half_pipeline(window, effect_vertex_path, effect_path, project_format,
+            btbh_gpu_effect_volume_kind(batch), report) ||
+        !btbh_gpu_scene_ensure_effect_volume_composite_pipeline(window, view_vertex_path, composite_path, project_format,
+            temporal, report)) {
+        return false;
+    }
+    if (slot != NULL && *slot != NULL) {
+        return true;
     }
     if (slot == NULL) {
         const uint32_t kind = btbh_gpu_effect_volume_kind(batch);
@@ -9248,7 +9454,7 @@ static bool btbh_gpu_scene_validate_world_details(
                 return false;
             }
         }
-        /* PILOT: what an effect volume may be. */
+        /* RFC 0038 (0.47.0): what an effect volume may be. */
         if (btbh_gpu_effect_volume(batch)) {
             const char *problem = btbh_gpu_effect_volume_problem(batch);
             if (problem != NULL) {
@@ -10192,7 +10398,7 @@ BTBH_GPU_SCENE_RUN_NOINLINE SDL_GPUGraphicsPipeline *btbh_gpu_scene_fx_pipeline(
     return slot != NULL ? *slot : NULL;
 }
 
-/* PILOT (effect volumes): a kind's pipeline this frame, as above. */
+/* RFC 0038 (0.47.0, effect volumes): a kind's pipeline this frame, as above. */
 BTBH_GPU_SCENE_RUN_NOINLINE SDL_GPUGraphicsPipeline *btbh_gpu_scene_effect_volume_pipeline(
     BTBHGPUSceneRuntime *runtime,
     bool temporal,
@@ -10203,7 +10409,7 @@ BTBH_GPU_SCENE_RUN_NOINLINE SDL_GPUGraphicsPipeline *btbh_gpu_scene_effect_volum
     return slot != NULL ? *slot : NULL;
 }
 
-/* PILOT (effect volumes): the noise lattice in the fast unlit list's entry 1, and slot 1 an FX card's block with the
+/* RFC 0038 (0.47.0, effect volumes): the noise lattice in the fast unlit list's entry 1, and slot 1 an FX card's block with the
    dig mask's only (not read). */
 BTBH_GPU_SCENE_RUN_NOINLINE void btbh_gpu_scene_bind_effect_volume(
     BTBHGPUSceneRunVerify *verify,
@@ -17025,13 +17231,14 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                 if (variant == 0u ? !want_plain : (cover ? !want_cover : !want_volumes)) {
                     continue;
                 }
-                /* PILOT: an effect volume takes its kind's pipeline alone (once, with the plain variant). */
+                /* RFC 0038 (0.47.0): an effect volume takes its kind's pipeline alone (once, with the plain variant). */
                 if (btbh_gpu_effect_volume(batch)) {
                     if (!volumes && !cover && !btbh_gpu_scene_ensure_effect_volume_pipeline(
                             window,
                             vertex_shader_path,
                             fragment_shader_path,
                             unshadowed_fragment_shader_path,
+                            post_vertex_shader_path,
                             shader_format,
                             setup->temporal_active,
                             setup->radiance_cascades_active,
@@ -21365,6 +21572,503 @@ SDL_GPUTexture *btbh_gpu_window_scene_taau_mask(const BTBHGPUWindow *window, uin
     return runtime != NULL ? runtime->taau_mask : NULL;
 }
 
+/* ---- RFC 0038 (0.47.0): effect volumes' budget and half resolution ---- */
+
+/* The window's budget (its own, or the defaults). */
+static BTBHGPUSceneEffectVolumeBudget btbh_gpu_scene_effect_volume_budget_of(const BTBHGPUWindow *window) {
+    BTBHGPUSceneEffectVolumeBudget budget;
+    if (window->effect_volume_budget_set) {
+        budget = window->effect_volume_budget;
+    } else {
+        btbh_gpu_effect_volume_budget_defaults(&budget);
+    }
+    return budget;
+}
+
+/* The frame's tiers by the window's budget (btbh_gpu_effect_volume_rank), into the runtime's arrays, and the window's
+   stats. Every instance of an effect volume batch the call's visibility lets in is weighed in each view whose own
+   visibility lets the batch in: its box (the unit cube under its matrix, moved by its centre's bend) projected by the
+   view's view-projection; off the screen when every corner is behind the camera or the corners' rectangle misses the
+   frame, the whole frame when some corner is behind the camera and some not, otherwise its rectangle's share of the
+   frame. Its distance is the nearest showing view's camera's to the box's centre, its fraction the largest. The
+   composite's reactive scale is the frame's (temporal) unless every half-resolution batch has REACTIVE_NONE. False,
+   with the report's error, when an array can't grow. */
+static bool btbh_gpu_scene_effect_volume_tiers(
+    BTBHGPUWindow *window,
+    BTBHGPUSceneRuntime *runtime,
+    const BTBHGPUSceneGeometryBatch *batches,
+    uint32_t batch_count,
+    const uint8_t *scene_visibility,
+    const BTBHGPUSceneViewFrame *view_frames,
+    const BTBHGPUSceneView *views,
+    uint32_t view_count,
+    const float *instances,
+    const float curvature[4],
+    float reactive_scale,
+    BTBHGPUSceneReport *report
+) {
+    SDL_zero(window->effect_volume_stats);
+    runtime->effect_volume_tiers_ready = false;
+    runtime->effect_volume_half_ready = false;
+    runtime->effect_volume_half_count = 0u;
+    runtime->effect_volume_half_reactive = 0.0f;
+    uint32_t total = 0u;
+    for (uint32_t batch_index = 0u; batch_index < batch_count; ++batch_index) {
+        const BTBHGPUSceneGeometryBatch *batch = &batches[batch_index];
+        if (btbh_gpu_effect_volume(batch) && (scene_visibility == NULL || scene_visibility[batch_index] != 0u)) {
+            total += batch->instance_count;
+        }
+    }
+    if (total == 0u || instances == NULL) {
+        return true;
+    }
+    if (runtime->effect_volume_tier_base_capacity < batch_count) {
+        uint32_t *grown = (uint32_t *)realloc(runtime->effect_volume_tier_base, (size_t)batch_count * sizeof(uint32_t));
+        if (grown == NULL) {
+            btbh_gpu_scene_error(report, BTBH_GPU_PLATFORM_FAILURE, "Could not allocate the effect volumes' tiers");
+            return false;
+        }
+        runtime->effect_volume_tier_base = grown;
+        runtime->effect_volume_tier_base_capacity = batch_count;
+    }
+    if (runtime->effect_volume_tier_capacity < total) {
+        uint8_t *tiers = (uint8_t *)realloc(runtime->effect_volume_tiers, (size_t)total);
+        if (tiers != NULL) {
+            runtime->effect_volume_tiers = tiers;
+        }
+        BTBHGPUEffectVolumeCandidate *candidates = (BTBHGPUEffectVolumeCandidate *)realloc(
+            runtime->effect_volume_candidates, (size_t)total * sizeof(BTBHGPUEffectVolumeCandidate));
+        if (candidates != NULL) {
+            runtime->effect_volume_candidates = candidates;
+        }
+        if (tiers == NULL || candidates == NULL) {
+            btbh_gpu_scene_error(report, BTBH_GPU_PLATFORM_FAILURE, "Could not allocate the effect volumes' tiers");
+            return false;
+        }
+        runtime->effect_volume_tier_capacity = total;
+    }
+    uint32_t slot = 0u;
+    uint32_t candidate_count = 0u;
+    for (uint32_t batch_index = 0u; batch_index < batch_count; ++batch_index) {
+        const BTBHGPUSceneGeometryBatch *batch = &batches[batch_index];
+        if (!btbh_gpu_effect_volume(batch) || (scene_visibility != NULL && scene_visibility[batch_index] == 0u)) {
+            runtime->effect_volume_tier_base[batch_index] = UINT32_MAX;
+            continue;
+        }
+        runtime->effect_volume_tier_base[batch_index] = slot;
+        for (uint32_t instance = 0u; instance < batch->instance_count; ++instance, ++slot) {
+            const float *matrix =
+                &instances[(size_t)(batch->first_instance + instance) * BTBH_GPU_SCENE_INSTANCE_FLOATS];
+            float origin[3] = {matrix[12], matrix[13], matrix[14]};
+            btbh_gpu_scene_taau_world_bend(curvature, origin);
+            float distance = FLT_MAX;
+            float fraction = 0.0f;
+            bool shown = false;
+            for (uint32_t view_index = 0u; view_index < view_count; ++view_index) {
+                const BTBHGPUSceneViewFrame *view_frame = &view_frames[view_index];
+                if (view_frame->visibility != NULL && view_frame->visibility[batch_index] == 0u) {
+                    continue;
+                }
+                const float *m = view_frame->view_projection;
+                float low[2] = {FLT_MAX, FLT_MAX};
+                float high[2] = {-FLT_MAX, -FLT_MAX};
+                uint32_t in_front = 0u;
+                for (uint32_t corner = 0u; corner < 8u; ++corner) {
+                    const float sx = (corner & 1u) != 0u ? 0.5f : -0.5f;
+                    const float sy = (corner & 2u) != 0u ? 0.5f : -0.5f;
+                    const float sz = (corner & 4u) != 0u ? 0.5f : -0.5f;
+                    float point[3];
+                    for (uint32_t axis = 0u; axis < 3u; ++axis) {
+                        point[axis] = origin[axis] + matrix[axis] * sx + matrix[4u + axis] * sy + matrix[8u + axis] * sz;
+                    }
+                    float clip[4];
+                    for (uint32_t row = 0u; row < 4u; ++row) {
+                        clip[row] = m[row] * point[0] + m[4u + row] * point[1] + m[8u + row] * point[2] + m[12u + row];
+                    }
+                    if (!(clip[3] > 1e-6f)) {
+                        continue;
+                    }
+                    in_front += 1u;
+                    for (uint32_t axis = 0u; axis < 2u; ++axis) {
+                        const float ndc = clip[axis] / clip[3];
+                        low[axis] = fminf(low[axis], ndc);
+                        high[axis] = fmaxf(high[axis], ndc);
+                    }
+                }
+                float view_fraction = 0.0f;
+                if (in_front == 0u) {
+                    continue;
+                } else if (in_front < 8u) {
+                    view_fraction = 1.0f;
+                } else {
+                    if (high[0] < -1.0f || low[0] > 1.0f || high[1] < -1.0f || low[1] > 1.0f) {
+                        continue;
+                    }
+                    const float width = fminf(high[0], 1.0f) - fmaxf(low[0], -1.0f);
+                    const float height = fminf(high[1], 1.0f) - fmaxf(low[1], -1.0f);
+                    view_fraction = fmaxf(width, 0.0f) * fmaxf(height, 0.0f) * 0.25f;
+                }
+                const float dx = origin[0] - views[view_index].position[0];
+                const float dy = origin[1] - views[view_index].position[1];
+                const float dz = origin[2] - views[view_index].position[2];
+                distance = fminf(distance, sqrtf(dx * dx + dy * dy + dz * dz));
+                fraction = fmaxf(fraction, view_fraction);
+                shown = true;
+            }
+            if (!shown) {
+                runtime->effect_volume_tiers[slot] = (uint8_t)BTBH_GPU_EFFECT_VOLUME_OFF_SCREEN;
+                continue;
+            }
+            BTBHGPUEffectVolumeCandidate *candidate = &runtime->effect_volume_candidates[candidate_count++];
+            candidate->distance = distance;
+            candidate->fraction = fraction;
+            candidate->order = slot;
+            candidate->slot = slot;
+        }
+    }
+    if (candidate_count > 1u) {
+        qsort(runtime->effect_volume_candidates, candidate_count, sizeof(BTBHGPUEffectVolumeCandidate),
+            btbh_gpu_effect_volume_candidate_compare);
+    }
+    const BTBHGPUSceneEffectVolumeBudget budget = btbh_gpu_scene_effect_volume_budget_of(window);
+    btbh_gpu_effect_volume_rank(&budget, runtime->effect_volume_candidates, candidate_count,
+        runtime->effect_volume_tiers);
+    bool half_reactive = false;
+    for (uint32_t batch_index = 0u; batch_index < batch_count; ++batch_index) {
+        const uint32_t base = runtime->effect_volume_tier_base[batch_index];
+        if (base == UINT32_MAX) {
+            continue;
+        }
+        const BTBHGPUSceneGeometryBatch *batch = &batches[batch_index];
+        for (uint32_t instance = 0u; instance < batch->instance_count; ++instance) {
+            switch (runtime->effect_volume_tiers[base + instance]) {
+                case BTBH_GPU_EFFECT_VOLUME_FULL:
+                    window->effect_volume_stats.full_count += 1u;
+                    break;
+                case BTBH_GPU_EFFECT_VOLUME_HALF:
+                    window->effect_volume_stats.half_count += 1u;
+                    half_reactive = half_reactive || batch->reactive_mode != BTBH_GPU_SCENE_REACTIVE_NONE;
+                    break;
+                case BTBH_GPU_EFFECT_VOLUME_SKIPPED:
+                    window->effect_volume_stats.skipped_count += 1u;
+                    break;
+                default:
+                    window->effect_volume_stats.off_screen_count += 1u;
+                    break;
+            }
+        }
+    }
+    runtime->effect_volume_half_count = window->effect_volume_stats.half_count;
+    runtime->effect_volume_half_reactive = half_reactive ? reactive_scale : BTBH_GPU_SCENE_REACTIVE_NONE_SCALE;
+    runtime->effect_volume_tiers_ready = true;
+    return true;
+}
+
+/* A batch's instances in a tier (its full ones, its half ones). */
+static void btbh_gpu_scene_effect_volume_batch_tiers(
+    const BTBHGPUSceneRuntime *runtime,
+    uint32_t batch_index,
+    const BTBHGPUSceneGeometryBatch *batch,
+    uint32_t *full_count,
+    uint32_t *half_count
+) {
+    *full_count = 0u;
+    *half_count = 0u;
+    const uint32_t base = runtime->effect_volume_tier_base[batch_index];
+    if (base == UINT32_MAX) {
+        return;
+    }
+    for (uint32_t instance = 0u; instance < batch->instance_count; ++instance) {
+        const uint8_t tier = runtime->effect_volume_tiers[base + instance];
+        *full_count += tier == BTBH_GPU_EFFECT_VOLUME_FULL ? 1u : 0u;
+        *half_count += tier == BTBH_GPU_EFFECT_VOLUME_HALF ? 1u : 0u;
+    }
+}
+
+/* Draws a geometry of an effect volume batch for its instances of one tier, each run of them in one draw (its vertex
+   and index buffers bound). */
+static void btbh_gpu_scene_draw_effect_volume_tier(
+    SDL_GPURenderPass *pass,
+    const BTBHGPUSceneRuntime *runtime,
+    uint32_t batch_index,
+    const BTBHGPUSceneGeometryBatch *batch,
+    const BTBHGPUSceneGeometryDraw *geometry,
+    uint8_t tier
+) {
+    const uint8_t *tiers = &runtime->effect_volume_tiers[runtime->effect_volume_tier_base[batch_index]];
+    uint32_t start = 0u;
+    while (start < batch->instance_count) {
+        if (tiers[start] != tier) {
+            start += 1u;
+            continue;
+        }
+        uint32_t end = start + 1u;
+        while (end < batch->instance_count && tiers[end] == tier) {
+            end += 1u;
+        }
+        if (geometry->index_buffer != NULL && geometry->index_count > 0u) {
+            SDL_DrawGPUIndexedPrimitives(pass, geometry->index_count, end - start, geometry->first_index,
+                geometry->vertex_base, batch->first_instance + start);
+        } else {
+            SDL_DrawGPUPrimitives(pass, geometry->vertex_count, end - start, (uint32_t)geometry->vertex_base,
+                batch->first_instance + start);
+        }
+        start = end;
+    }
+}
+
+/* The half target at this render size (half each way, rounded up), made or remade where it differs, and its
+   sampler. */
+static bool btbh_gpu_scene_ensure_effect_volume_half_target(
+    BTBHGPUWindow *window,
+    uint32_t render_width,
+    uint32_t render_height,
+    BTBHGPUSceneReport *report
+) {
+    BTBHGPUSceneRuntime *runtime = window->scene_runtime;
+    SDL_GPUDevice *device = window->device->gpu;
+    const uint32_t width = (render_width + 1u) / 2u;
+    const uint32_t height = (render_height + 1u) / 2u;
+    if (runtime->effect_volume_half_target == NULL || runtime->effect_volume_half_width != width ||
+        runtime->effect_volume_half_height != height) {
+        if (runtime->effect_volume_half_target != NULL) {
+            SDL_ReleaseGPUTexture(device, runtime->effect_volume_half_target);
+            runtime->effect_volume_half_target = NULL;
+        }
+        SDL_GPUTextureCreateInfo info;
+        SDL_zero(info);
+        info.type = SDL_GPU_TEXTURETYPE_2D;
+        info.format = runtime->scene_color_format;
+        info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        info.width = width;
+        info.height = height;
+        info.layer_count_or_depth = 1u;
+        info.num_levels = 1u;
+        info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        runtime->effect_volume_half_target = SDL_CreateGPUTexture(device, &info);
+        if (runtime->effect_volume_half_target == NULL) {
+            btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+            return false;
+        }
+        runtime->effect_volume_half_width = width;
+        runtime->effect_volume_half_height = height;
+    }
+    if (runtime->effect_volume_half_sampler == NULL) {
+        SDL_GPUSamplerCreateInfo sampler;
+        SDL_zero(sampler);
+        sampler.min_filter = SDL_GPU_FILTER_LINEAR;
+        sampler.mag_filter = SDL_GPU_FILTER_LINEAR;
+        sampler.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+        sampler.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        sampler.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        sampler.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        runtime->effect_volume_half_sampler = SDL_CreateGPUSampler(device, &sampler);
+        if (runtime->effect_volume_half_sampler == NULL) {
+            btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The half-resolution pass, before the transparent pass: the half target cleared, then in each view every effect
+   volume instance the budget drew at half resolution, in the batches' order, with the view's frame block (as the
+   transparent pass fills it, the instances' motion off) and the kind's half pipeline. The viewport is exactly half the
+   render size, so each half pixel's ray is the full frame's through the same point, and the soft fade's pixel size
+   twice the render's; a target view's rect is halved, rounded out. Sets runtime->effect_volume_half_ready. False, with
+   SDL's error set, when the pass can't begin or a pipeline is missing. */
+static bool btbh_gpu_scene_encode_effect_volume_half(
+    SDL_GPUCommandBuffer *command,
+    BTBHGPUSceneRuntime *runtime,
+    const BTBHGPUSceneFrameSetup *setup,
+    const BTBHGPUSceneLighting *lighting,
+    const BTBHGPUScenePost *post,
+    const BTBHGPUSceneView *views,
+    const BTBHGPUSceneViewFrame *view_frames,
+    uint32_t view_count,
+    const float previous_world_curvature[4],
+    const float temporal_controls[4],
+    float temporal_lod_bias,
+    const BTBHGPUSceneGeometryBatch *batches,
+    uint32_t batch_count,
+    const uint8_t *scene_visibility,
+    SDL_GPUBuffer *transient_instance_buffer,
+    uint32_t render_width,
+    uint32_t render_height,
+    const SDL_Rect *render_scissor,
+    bool scene_distance_ready
+) {
+    runtime->effect_volume_half_ready = false;
+    SDL_GPUColorTargetInfo target;
+    SDL_zero(target);
+    target.texture = runtime->effect_volume_half_target;
+    target.load_op = SDL_GPU_LOADOP_CLEAR;
+    target.store_op = SDL_GPU_STOREOP_STORE;
+    target.cycle = true;
+    SDL_InsertGPUDebugLabel(command, "BTBH Effect Volumes Half");
+    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(command, &target, 1u, NULL);
+    if (pass == NULL) {
+        return false;
+    }
+    SDL_GPUViewport viewport;
+    SDL_zero(viewport);
+    viewport.w = (float)render_width * 0.5f;
+    viewport.h = (float)render_height * 0.5f;
+    viewport.max_depth = 1.0f;
+    SDL_SetGPUViewport(pass, &viewport);
+    if (render_scissor != NULL) {
+        SDL_Rect half;
+        half.x = render_scissor->x / 2;
+        half.y = render_scissor->y / 2;
+        half.w = (render_scissor->x + render_scissor->w + 1) / 2 - half.x;
+        half.h = (render_scissor->y + render_scissor->h + 1) / 2 - half.y;
+        SDL_SetGPUScissor(pass, &half);
+    }
+    BTBHGPUSceneDigMaskUniforms dig_mask;
+    SDL_zero(dig_mask);
+    for (uint32_t view_index = 0u; view_index < view_count; ++view_index) {
+        const BTBHGPUSceneViewFrame *view_frame = &view_frames[view_index];
+        BTBHGPUSceneUniforms uniforms;
+        BTBHGPUSceneFragmentUniforms fragment_uniforms;
+        btbh_gpu_scene_frame_uniforms(
+            runtime,
+            lighting,
+            view_frame->lighting,
+            post,
+            setup,
+            view_frame->view_projection,
+            views[view_index].right,
+            views[view_index].up,
+            views[view_index].position,
+            view_frame->previous_view_projection,
+            previous_world_curvature,
+            temporal_controls,
+            temporal_lod_bias,
+            view_frame->clip_plane,
+            view_frame->sun_matrix,
+            view_frame->spot_matrix,
+            view_frame->spot_empty,
+            &uniforms,
+            &fragment_uniforms
+        );
+        uniforms.temporal_controls[2] = 0.0f;
+        fragment_uniforms.procedural_controls[2] = 0.0f;
+        BTBHGPUSceneSoftFadeUniforms soft_fade;
+        SDL_zero(soft_fade);
+        (void)memcpy(soft_fade.inverse_view_projection, view_frame->inverse_view_projection,
+            sizeof(soft_fade.inverse_view_projection));
+        soft_fade.camera_position[0] = views[view_index].position[0];
+        soft_fade.camera_position[1] = views[view_index].position[1];
+        soft_fade.camera_position[2] = views[view_index].position[2];
+        soft_fade.pixel[0] = 2.0f / (float)render_width;
+        soft_fade.pixel[1] = 2.0f / (float)render_height;
+        soft_fade.pixel[3] = scene_distance_ready ? 1.0f : 0.0f;
+        for (uint32_t batch_index = 0u; batch_index < batch_count; ++batch_index) {
+            const BTBHGPUSceneGeometryBatch *batch = &batches[batch_index];
+            if (!btbh_gpu_effect_volume(batch) || runtime->effect_volume_tier_base[batch_index] == UINT32_MAX ||
+                (scene_visibility != NULL && scene_visibility[batch_index] == 0u) ||
+                (view_frame->visibility != NULL && view_frame->visibility[batch_index] == 0u)) {
+                continue;
+            }
+            uint32_t full_count = 0u;
+            uint32_t half_count = 0u;
+            btbh_gpu_scene_effect_volume_batch_tiers(runtime, batch_index, batch, &full_count, &half_count);
+            if (half_count == 0u) {
+                continue;
+            }
+            SDL_GPUGraphicsPipeline *pipeline =
+                runtime->effect_volume_half_pipelines[btbh_gpu_effect_volume_kind(batch)];
+            if (pipeline == NULL) {
+                SDL_EndGPURenderPass(pass);
+                return SDL_SetError("BTBH effect volumes: a kind's half-resolution pipeline is missing");
+            }
+            uniforms.material_color[0] = (float)batch->albedo_red / 255.0f;
+            uniforms.material_color[1] = (float)batch->albedo_green / 255.0f;
+            uniforms.material_color[2] = (float)batch->albedo_blue / 255.0f;
+            uniforms.material_color[3] = (float)batch->albedo_alpha / 255.0f;
+            uniforms.uv_transform[0] = batch->uv_scale_x;
+            uniforms.uv_transform[1] = batch->uv_scale_y;
+            uniforms.uv_transform[2] = batch->uv_offset_x;
+            uniforms.uv_transform[3] = batch->uv_offset_y;
+            uniforms.bone_offset = 0u;
+            uniforms.previous_bone_offset = 0u;
+            uniforms.billboard_mode = (uint32_t)batch->billboard_mode;
+            uniforms.instance_uv_rect = 0u;
+            uniforms.unlit_enabled = (uint32_t)batch->unlit_enabled;
+            uniforms.surface_variant = (uint32_t)batch->surface_variant;
+            uniforms.surface_controls[0] = batch->surface_time;
+            (void)memcpy(uniforms.surface_parameters0, batch->surface_parameters0, sizeof(uniforms.surface_parameters0));
+            (void)memcpy(uniforms.surface_parameters1, batch->surface_parameters1, sizeof(uniforms.surface_parameters1));
+            SDL_PushGPUVertexUniformData(command, 0u, &uniforms, (uint32_t)sizeof(uniforms));
+            SDL_PushGPUFragmentUniformData(command, 0u, &fragment_uniforms, (uint32_t)sizeof(fragment_uniforms));
+            SDL_PushGPUFragmentUniformData(command, 2u, &soft_fade, (uint32_t)sizeof(soft_fade));
+            SDL_GPUTextureSamplerBinding samplers[4];
+            SDL_zeroa(samplers);
+            samplers[0].texture = runtime->fallback_texture->texture;
+            samplers[0].sampler = runtime->fallback_texture->sampler;
+            btbh_gpu_scene_bind_effect_volume(NULL, command, runtime, &dig_mask, &samplers[1]);
+            samplers[2] = samplers[0];
+            samplers[3].texture = scene_distance_ready ? runtime->scene_distance_texture : runtime->fallback_texture->texture;
+            samplers[3].sampler = runtime->fallback_texture->sampler;
+            SDL_BindGPUGraphicsPipeline(pass, pipeline);
+            SDL_GPUBuffer *storage_buffers[2] = {transient_instance_buffer, transient_instance_buffer};
+            SDL_BindGPUVertexStorageBuffers(pass, 0u, storage_buffers, 2u);
+            SDL_BindGPUFragmentSamplers(pass, 0u, samplers, 4u);
+            const uint32_t geometry_count =
+                batch->kind == BTBH_GPU_SCENE_GEOMETRY_MODEL ? batch->model->primitive_count : 1u;
+            for (uint32_t geometry_index = 0u; geometry_index < geometry_count; ++geometry_index) {
+                if (!btbh_gpu_scene_batch_uses_geometry(batch, geometry_index)) {
+                    continue;
+                }
+                const BTBHGPUSceneGeometryDraw geometry = btbh_gpu_scene_geometry_draw(batch, geometry_index);
+                SDL_GPUBufferBinding vertex_binding;
+                SDL_zero(vertex_binding);
+                vertex_binding.buffer = geometry.vertex_buffer;
+                SDL_BindGPUVertexBuffers(pass, 0u, &vertex_binding, 1u);
+                if (geometry.index_buffer != NULL && geometry.index_count > 0u) {
+                    SDL_GPUBufferBinding index_binding;
+                    SDL_zero(index_binding);
+                    index_binding.buffer = geometry.index_buffer;
+                    SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                }
+                btbh_gpu_scene_draw_effect_volume_tier(pass, runtime, batch_index, batch, &geometry,
+                    (uint8_t)BTBH_GPU_EFFECT_VOLUME_HALF);
+            }
+        }
+    }
+    SDL_EndGPURenderPass(pass);
+    runtime->effect_volume_half_ready = true;
+    return true;
+}
+
+/* Lays the half target over the scene in the transparent pass, in a view's half (its clip plane; zeros the whole
+   frame): production_post_view.vert's triangle, the target sampled bilinear at each pixel's centre, the reactive mask
+   from the composited alpha at the frame's scale (temporal). The caller forgets what the pass held: this binds its own
+   pipeline, pushes vertex and fragment slot 0 and binds fragment sampler 0. */
+static void btbh_gpu_scene_draw_effect_volume_composite(
+    SDL_GPUCommandBuffer *command,
+    SDL_GPURenderPass *pass,
+    const BTBHGPUSceneRuntime *runtime,
+    bool temporal,
+    const float clip_plane[4]
+) {
+    SDL_BindGPUGraphicsPipeline(pass, runtime->effect_volume_composite_pipelines[temporal ? 1u : 0u]);
+    SDL_PushGPUVertexUniformData(command, 0u, clip_plane, (uint32_t)(4u * sizeof(float)));
+    const float block[4] = {
+        0.5f / (float)runtime->effect_volume_half_width,
+        0.5f / (float)runtime->effect_volume_half_height,
+        temporal ? runtime->effect_volume_half_reactive : 0.0f,
+        0.0f,
+    };
+    SDL_PushGPUFragmentUniformData(command, 0u, block, (uint32_t)sizeof(block));
+    SDL_GPUTextureSamplerBinding binding;
+    SDL_zero(binding);
+    binding.texture = runtime->effect_volume_half_target;
+    binding.sampler = runtime->effect_volume_half_sampler;
+    SDL_BindGPUFragmentSamplers(pass, 0u, &binding, 1u);
+    SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
+}
+
 static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     BTBHGPUWindow *window,
     const char *vertex_shader_path,
@@ -21424,6 +22128,12 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             0,
             sizeof(window->scene_telemetry)
         );
+        /* RFC 0038 (0.47.0): this present's effect volume counts (btbh_gpu_scene_effect_volume_tiers). */
+        SDL_zero(window->effect_volume_stats);
+        if (window->scene_runtime != NULL) {
+            window->scene_runtime->effect_volume_tiers_ready = false;
+            window->scene_runtime->effect_volume_half_ready = false;
+        }
     }
     const uint64_t prepare_started_ticks = SDL_GetTicksNS();
     const bool detailed_prepare_telemetry =
@@ -23017,6 +23727,17 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
        the occlusion, the reflections, the distance pass) and the rest after it (the step after that, which runs the
        apply first). Each view that draws volumes parts its batches so; a view that draws none draws its flagged ones in
        the second pass, in their order. Every other frame has its steps and phases as before. */
+    /* RFC 0038 (0.47.0): the effect volumes' tiers by the window's budget, and the half target for a frame with one at
+       half resolution. */
+    if (!btbh_gpu_scene_effect_volume_tiers(window, runtime, batches, batch_count, scene_visibility, view_frames, views,
+            view_count, instances, post->world_curvature, temporal_active ? post->temporal_reactive_scale : 0.0f,
+            report) ||
+        (runtime->effect_volume_half_count > 0u &&
+         !btbh_gpu_scene_ensure_effect_volume_half_target(window, render_width, render_height, report))) {
+        btbh_gpu_scene_cancel_submission(window, command);
+        free(bone_offsets);
+        return report->result;
+    }
     const bool before_volumes_split =
         volumes_active &&
         geometry_phase_count > 1u &&
@@ -23598,6 +24319,20 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 return report->result;
             }
         }
+        if (transparency_phase == 1u && !before_volumes_step && runtime->effect_volume_tiers_ready &&
+            runtime->effect_volume_half_count > 0u) {
+            /* RFC 0038 (0.47.0): the effect volumes the budget drew at half resolution, into the half target, which
+               this pass lays over the scene at each view's first batch with one. */
+            if (!btbh_gpu_scene_encode_effect_volume_half(command, runtime, &setup, lighting, post, views, view_frames,
+                    view_count, previous_world_curvature, temporal_controls, temporal_lod_bias, batches, batch_count,
+                    scene_visibility, transient_instance_buffer, render_width, render_height, render_scissor,
+                    scene_distance_ready)) {
+                btbh_gpu_scene_cancel_submission(window, command);
+                free(bone_offsets);
+                btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+                return report->result;
+            }
+        }
         if (refraction_phase) {
             if (!btbh_gpu_scene_ensure_refraction_target(
                     window,
@@ -23706,6 +24441,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
            order and maps; a view's first batch binds and pushes all it needs. Under BTBH_GPU_COST_LOG's split frames a
            second view draws in a pass of its own (the targets loaded), so that the log times the views apart. */
         const bool view_cost_split = view_count > 1u && btbh_gpu_cost_split_device != NULL;
+        /* RFC 0038 (0.47.0): the views whose half-resolution effect volumes this pass laid over the scene. */
+        uint32_t view_effect_composited = 0u;
         for (uint32_t view_index = 0u; view_index < view_count; ++view_index) {
         BTBHGPUSceneViewFrame *const view_frame = &view_frames[view_index];
         const uint64_t view_started_ticks = SDL_GetTicksNS();
@@ -23876,6 +24613,31 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 : 1u;
         /* (RFC 0014: the view's instances count each batch it draws once.) */
         bool batch_drawn_in_view = false;
+        /* RFC 0038: an effect volume's full-resolution instances draw here; at the view's first batch with one at half
+           resolution the half target is laid over the scene first (once a view). A batch with none at full resolution
+           draws nothing more. */
+        uint32_t effect_full_count = UINT32_MAX;
+        if (transparency_phase == 1u && !before_volumes_step && btbh_gpu_effect_volume(batch) &&
+            runtime->effect_volume_tiers_ready && runtime->effect_volume_tier_base[batch_index] != UINT32_MAX &&
+            !(scene_visibility != NULL && scene_visibility[batch_index] == 0u) &&
+            !(view_frame->visibility != NULL && view_frame->visibility[batch_index] == 0u)) {
+            uint32_t effect_half_count = 0u;
+            btbh_gpu_scene_effect_volume_batch_tiers(runtime, batch_index, batch, &effect_full_count,
+                &effect_half_count);
+            if (effect_half_count > 0u && runtime->effect_volume_half_ready &&
+                (view_effect_composited & (1u << view_index)) == 0u) {
+                btbh_gpu_scene_draw_effect_volume_composite(command, pass, runtime, temporal_active,
+                    view_frame->clip_plane);
+                view_effect_composited |= 1u << view_index;
+                bound_model_pipeline = NULL;
+                run_batch = NULL;
+                pushed_table = NULL;
+                cover_pushed = false;
+                lean_lights_pushed = false;
+                pushed_lift = NULL;
+                particle_frame_pushed = false;
+            }
+        }
         for (uint32_t geometry_index = 0u;
              geometry_index < geometry_count;
             ++geometry_index) {
@@ -23908,7 +24670,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 (view_frame->visibility != NULL &&
                  view_frame->visibility[batch_index] == 0u) ||
                 batch_transparency_phase != transparency_phase ||
-                (transparency_phase == 1u && drawn_before_volumes != before_volumes_step)) {
+                (transparency_phase == 1u && drawn_before_volumes != before_volumes_step) ||
+                effect_full_count == 0u) {
                 continue;
             }
             /* 0.39.0, BTBH_GPU_DEBUG_DEPTH_SPLIT (setup.depth_split): a see-through pass ends before a batch whose
@@ -24171,7 +24934,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                      btbh_gpu_fx_card(batch));
                 /* RFC 0026 (0.28.0): an FX card draws (in the transparent pass only) with its FX pipeline (plain or with
                    the volumes, the lean files' with the frame's lean cut), which this frame's pipelines made. */
-                /* PILOT: an effect volume binds as an FX card with the soft fade (its own pipeline, the noise in the
+                /* RFC 0038 (0.47.0): an effect volume binds as an FX card with the soft fade (its own pipeline, the noise in the
                    ramp's place). */
                 const bool batch_effect_volume = transparent_phase && btbh_gpu_effect_volume(batch);
                 const bool batch_fx = (transparent_phase && btbh_gpu_fx_card(batch)) || batch_effect_volume;
@@ -24812,6 +25575,11 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     );
                     bound_index_buffer = index_buffer;
                 }
+                if (effect_full_count != UINT32_MAX) {
+                    /* RFC 0038: its full-resolution instances alone. */
+                    btbh_gpu_scene_draw_effect_volume_tier(pass, runtime, batch_index, batch, &geometry,
+                        (uint8_t)BTBH_GPU_EFFECT_VOLUME_FULL);
+                } else {
                 SDL_DrawGPUIndexedPrimitives(
                     pass,
                     index_count,
@@ -24820,6 +25588,10 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     vertex_base,
                     batch->first_instance
                 );
+                }
+            } else if (effect_full_count != UINT32_MAX) {
+                btbh_gpu_scene_draw_effect_volume_tier(pass, runtime, batch_index, batch, &geometry,
+                    (uint8_t)BTBH_GPU_EFFECT_VOLUME_FULL);
             } else {
                 SDL_DrawGPUPrimitives(
                     pass,
@@ -27512,6 +28284,46 @@ void btbh_gpu_scene_cel_look_defaults(BTBHGPUSceneCelLook *look) {
     }
 }
 
+BTBHGPUResult btbh_gpu_window_scene_set_effect_volume_budget(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneEffectVolumeBudget *budget,
+    BTBHGPUSceneReport *report
+) {
+    const char *problem = window == NULL
+        ? "Effect volume budget: the window is NULL"
+        : (budget != NULL ? btbh_gpu_effect_volume_budget_problem(budget) : NULL);
+    if (problem != NULL) {
+        if (report != NULL) {
+            report->result = BTBH_GPU_INVALID_ARGUMENT;
+            (void)snprintf(report->message, sizeof(report->message), "%s", problem);
+        }
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    if (budget != NULL) {
+        window->effect_volume_budget = *budget;
+    } else {
+        btbh_gpu_effect_volume_budget_defaults(&window->effect_volume_budget);
+    }
+    window->effect_volume_budget_set = true;
+    if (report != NULL) {
+        report->result = BTBH_GPU_OK;
+        report->message[0] = '\0';
+    }
+    return BTBH_GPU_OK;
+}
+
+void btbh_gpu_scene_effect_volume_budget_defaults(BTBHGPUSceneEffectVolumeBudget *budget) {
+    if (budget != NULL) {
+        btbh_gpu_effect_volume_budget_defaults(budget);
+    }
+}
+
+void btbh_gpu_window_scene_effect_volume_stats(const BTBHGPUWindow *window, BTBHGPUSceneEffectVolumeStats *stats) {
+    if (window != NULL && stats != NULL) {
+        *stats = window->effect_volume_stats;
+    }
+}
+
 void btbh_gpu_window_scene_material_targets(
     BTBHGPUWindow *window,
     SDL_GPUTexture **ambient,
@@ -29743,6 +30555,26 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
                 );
             }
         }
+        for (uint32_t kind = 0u; kind < (uint32_t)BTBH_GPU_SCENE_EFFECT_VOLUME_COUNT; ++kind) {
+            if (window->scene_runtime->effect_volume_half_pipelines[kind] != NULL) {
+                SDL_ReleaseGPUGraphicsPipeline(device, window->scene_runtime->effect_volume_half_pipelines[kind]);
+                window->scene_runtime->effect_volume_half_pipelines[kind] = NULL;
+            }
+        }
+        for (uint32_t temporal = 0u; temporal < 2u; ++temporal) {
+            if (window->scene_runtime->effect_volume_composite_pipelines[temporal] != NULL) {
+                SDL_ReleaseGPUGraphicsPipeline(device, window->scene_runtime->effect_volume_composite_pipelines[temporal]);
+                window->scene_runtime->effect_volume_composite_pipelines[temporal] = NULL;
+            }
+        }
+        if (window->scene_runtime->effect_volume_half_target != NULL) {
+            SDL_ReleaseGPUTexture(device, window->scene_runtime->effect_volume_half_target);
+            window->scene_runtime->effect_volume_half_target = NULL;
+        }
+        if (window->scene_runtime->effect_volume_half_sampler != NULL) {
+            SDL_ReleaseGPUSampler(device, window->scene_runtime->effect_volume_half_sampler);
+            window->scene_runtime->effect_volume_half_sampler = NULL;
+        }
         if (window->scene_runtime->effect_volume_noise != NULL) {
             SDL_ReleaseGPUTexture(device, window->scene_runtime->effect_volume_noise);
             window->scene_runtime->effect_volume_noise = NULL;
@@ -29868,6 +30700,14 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
         free(window->scene_runtime->effect_volume_pipelines[kind]);
         window->scene_runtime->effect_volume_pipelines[kind] = NULL;
     }
+    free(window->scene_runtime->effect_volume_tier_base);
+    window->scene_runtime->effect_volume_tier_base = NULL;
+    window->scene_runtime->effect_volume_tier_base_capacity = 0u;
+    free(window->scene_runtime->effect_volume_tiers);
+    window->scene_runtime->effect_volume_tiers = NULL;
+    free(window->scene_runtime->effect_volume_candidates);
+    window->scene_runtime->effect_volume_candidates = NULL;
+    window->scene_runtime->effect_volume_tier_capacity = 0u;
     if (window->scene_runtime->fx_grey_ramp != NULL) {
         btbh_gpu_texture_destroy(window->scene_runtime->fx_grey_ramp);
         window->scene_runtime->fx_grey_ramp = NULL;

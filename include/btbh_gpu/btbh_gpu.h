@@ -833,37 +833,67 @@ typedef enum BTBHGPUSceneSurfaceVariant {
      * shader's two (a second frame when z has a fraction, the noise tap with scroll, polar or custom w); on the lean
      * files none more. A renderer before 0.28.0 refuses the variant (13 is past its COUNT). */
     BTBH_GPU_SCENE_SURFACE_FX_CARD = 13,
-    /* PILOT (branch pilot/effect-volumes, not released; no API promise): an effect volume. The batch's mesh is a box
-     * spanning -0.5..0.5 on each axis (a unit cube), placed by each instance's matrix; a fragment shader of the effect's
-     * own raymarches the effect inside it (rustlab's SFX Lab effects, ported: BTBHGPUSceneEffectVolumeKind), stopped
-     * at the scene's surface (the soft fade's distance pass), and blends it premultiplied over the scene.
-     * - surface_parameters0[0]: the kind, a whole number below BTBH_GPU_SCENE_EFFECT_VOLUME_COUNT. [1]: the quality,
-     *   the march's step count's multiplier (0 as 1; 0.25..2). [2], [3] and surface_parameters1 must be 0.
-     * - Each instance: custom x the effect's clock in seconds (its own), colour rgb a linear tint and brightness on the
-     *   effect's light (above 1 allowed), a its opacity.
-     * - The box maps linearly to the effect's stage (btbh_gpu_effect_volume_stage): keep its proportions to draw the
-     *   effect undistorted. A world bend moves the box as a rigid body by its centre's bend.
-     * - Needs: not skinned (a custom mesh or a model), unlit_enabled 1..3, blend_mode BTBH_GPU_SCENE_BLEND_PREMULTIPLIED_ALPHA,
-     *   depth_compare BTBH_GPU_SCENE_DEPTH_ALWAYS and cull_mode BTBH_GPU_SCENE_CULL_FRONT (the box's back faces, so
-     *   that a camera inside it still draws it), no height lift, no world detail, none of the instance flags
-     *   (UV_RECT, LIGHT_FACTOR, PARTICLE_SHADOW) and none of flags2's.
-     * - The effect's solid parts (stone, water, jelly) take the scene's sun and ambient; its glows don't. Casts no
-     *   shadow, is no radiance cascades source, takes no cover, no volumes. */
+    /* RFC 0038 (since 0.47.0): an effect volume. The batch's mesh is a box spanning -0.5..0.5 on each axis (a unit
+     * cube), placed by each instance's matrix. A fragment shader of the effect's own raymarches the effect inside it
+     * (rustlab's SFX Lab effects, ported: BTBHGPUSceneEffectVolumeKind; MIT, THIRD_PARTY_NOTICES.md), stops each ray
+     * at the scene's surface (the soft fade's distance pass, which a frame with an effect volume runs) and blends the
+     * effect premultiplied over the scene in the transparent pass, in the batches' order.
+     * - The batch: surface_parameters0[0] the kind, a whole number below BTBH_GPU_SCENE_EFFECT_VOLUME_COUNT. [1] the
+     *   quality, the march's step count's multiplier: 0 as 1, else 0.25..2 (the inferno's cost follows it; the others'
+     *   barely move). [2] the light floor, 0..1: the effect's lit parts (stone, water, jelly) take at least this much
+     *   light, as a fraction of their own colours, so they read at night (0: the scene's sun and ambient alone; 0.3
+     *   reads under v2's moon). [3] and surface_parameters1 must be 0. albedo_red..alpha multiply every instance's
+     *   colour (255 each for none).
+     * - Each instance (the present's transient instances, 24 floats): the matrix places the box. custom x is the
+     *   effect's clock in seconds, its own: start it at 0 when the effect starts (a float clock holds the effects'
+     *   motion for about an hour). colour rgb is a linear tint and brightness on the effect (above 1 allowed), a its
+     *   opacity (0..1). custom y, z and w are reserved (not read; write 0).
+     * - The box maps linearly to the effect's stage (listed with BTBHGPUSceneEffectVolumeKind): keep its proportions
+     *   to draw the effect undistorted. A world bend moves the box as a rigid body by its centre's bend.
+     * - The window's budget (btbh_gpu_window_scene_set_effect_volume_budget) picks each instance's resolution every
+     *   frame: full; half, drawn into a half-size target before the transparent pass and laid over the scene at the
+     *   first batch in the view's order that has one (so half-resolution instances keep their order among themselves,
+     *   not with the transparent batches between them); or not drawn. By default an instance covering 15% of the frame
+     *   or more draws at half resolution, so a close-up costs about a third.
+     * - Needs: not skinned (a custom mesh or a model), instance_buffer NULL (the budget reads each instance's matrix),
+     *   unlit_enabled 1..3, blend_mode BTBH_GPU_SCENE_BLEND_PREMULTIPLIED_ALPHA, depth_compare
+     *   BTBH_GPU_SCENE_DEPTH_ALWAYS and cull_mode BTBH_GPU_SCENE_CULL_FRONT (the box's back faces, so that a camera
+     *   inside it still draws it), no stencil (reference 0, compare ALWAYS, fail and depth fail KEEP, pass REPLACE), no
+     *   height lift, no world detail, none of the instance flags (UV_RECT, LIGHT_FACTOR, PARTICLE_SHADOW) and none of
+     *   flags2's. Otherwise the present (and the prewarm) fails with BTBH_GPU_INVALID_ARGUMENT ("GPU scene batch N:
+     *   surface_variant EFFECT_VOLUME: ...").
+     * - What it does not do: it lights nothing (no light of its own on the scene: add a lamp or point light for a
+     *   fire's glow), casts and takes no shadow (its lit parts take the sun unshadowed), takes no fog or volumes (it is
+     *   not in the lit volumes, nor are they in it), writes no motion vectors (FSR 3 and the phone TAAU take it
+     *   through the reactive mask, from its alpha), is no radiance cascades source, takes no cover.
+     * - Files: production_effect_volume.vert beside the static vertex shader, production_effect_volume_<kind>.frag
+     *   beside the fast unlit shader the frame's variant picks, and for the half resolution
+     *   production_effect_volume_composite.frag and production_post_view.vert beside them. Pipelines of their own, made
+     *   by a scene runtime's first effect volume of a kind or by a prewarm with one; a host that draws none opens none.
+     * - Cost (RTX 3070 Ti, 1920x1080, per instance at v2's classic view, one instance to ten, quality 1 / 0.5):
+     *   inferno 0.35-0.27 / 0.20-0.14 ms, stone-eruption 0.09-0.05 / 0.08-0.05, waterspout 0.17-0.10 / 0.12-0.07,
+     *   slime-splash 0.13-0.05 / 0.11-0.05. One close up (a camera 4.2 units from it) at full resolution / at half:
+     *   inferno 5.6 / 1.6 ms, stone-eruption 1.1 / 0.34, waterspout 1.6 / 0.53, slime-splash 1.0 / 0.37 (RFC 0038's
+     *   table). A renderer before 0.47.0 refuses the variant (14 is past its COUNT). */
     BTBH_GPU_SCENE_SURFACE_EFFECT_VOLUME = 14,
     BTBH_GPU_SCENE_SURFACE_COUNT = 15
 } BTBHGPUSceneSurfaceVariant;
 
-/* PILOT: the effects an effect volume draws (surface_parameters0[0]), each ported from rustlab's SFX Lab
- * (https://github.com/octopus7/rustlab, sfxlab/effects/<id>, MIT; THIRD_PARTY_NOTICES.md). Each one's stage (x by y by
- * z, the floor at y 0) is listed: the box's proportions. */
+/* RFC 0038 (since 0.47.0): the effects an effect volume draws (surface_parameters0[0]), each ported from rustlab's SFX Lab
+ * (https://github.com/octopus7/rustlab, sfxlab/effects/<id>, MIT; THIRD_PARTY_NOTICES.md). Each one's stage is listed,
+ * in the effect's own units, its ground at y 0: the box (-0.5..0.5 each way) maps linearly onto it. To stand an
+ * effect `cells` wide on the ground at (x, g, z): scale k = cells / (x hi - x lo), the box's size (hi - lo) times k
+ * on each axis, its centre (x + (x lo + x hi) / 2 k, g + (y lo + y hi) / 2 k, z + (z lo + z hi) / 2 k). */
 typedef enum BTBHGPUSceneEffectVolumeKind {
-    /* inferno: a fire column with smoke, soot and embers; 1 by 1.05 by 1. */
+    /* inferno: a fire column with smoke, soot and embers; x -0.5..0.5, y 0..1.05, z -0.5..0.5. */
     BTBH_GPU_SCENE_EFFECT_VOLUME_INFERNO = 0,
-    /* stone-eruption: basalt columns and shards thrust from a glowing fissure, with dust; 1.24 by 1.04 by 1.24. */
+    /* stone-eruption: basalt columns and shards thrust from a glowing fissure, with dust; x -0.62..0.62,
+       y -0.04..1, z -0.62..0.62. */
     BTBH_GPU_SCENE_EFFECT_VOLUME_STONE_ERUPTION = 1,
-    /* waterspout: a twisting hollow water funnel with foam and spray; 0.96 by 0.82 by 0.96. */
+    /* waterspout: a twisting hollow water funnel with foam and spray; x -0.48..0.48, y -0.07..0.75, z -0.48..0.48. */
     BTBH_GPU_SCENE_EFFECT_VOLUME_WATERSPOUT = 2,
-    /* slime-splash: a jelly glob falling into a puddle, its crown and column, droplets; 0.94 by 0.83 by 0.94. */
+    /* slime-splash: a jelly glob falling into a puddle, its crown and column, droplets; x -0.47..0.47, y -0.03..0.8,
+       z -0.47..0.47. */
     BTBH_GPU_SCENE_EFFECT_VOLUME_SLIME_SPLASH = 3,
     BTBH_GPU_SCENE_EFFECT_VOLUME_COUNT = 4
 } BTBHGPUSceneEffectVolumeKind;
@@ -874,7 +904,7 @@ typedef enum BTBHGPUSceneEffectVolumeKind {
 #define BTBH_GPU_SCENE_HAS_SURFACE_ICE 1
 /* Defined when BTBH_GPU_SCENE_SURFACE_FX_CARD exists (RFC 0026, since 0.28.0). */
 #define BTBH_GPU_SCENE_HAS_SURFACE_FX_CARD 1
-/* PILOT: defined when BTBH_GPU_SCENE_SURFACE_EFFECT_VOLUME exists (branch pilot/effect-volumes, not released). */
+/* Defined when BTBH_GPU_SCENE_SURFACE_EFFECT_VOLUME and its budget exist (RFC 0038, since 0.47.0). */
 #define BTBH_GPU_SCENE_HAS_EFFECT_VOLUMES 1
 
 /* How a batch takes part in the horizon-based ambient occlusion (BTBHGPUScenePost.ssao_enabled 2; the
@@ -6138,6 +6168,60 @@ BTBHGPUResult btbh_gpu_window_scene_set_cel_look(
    (1.5 pixels, black, opacity 0.9, depth threshold 0.03, creases 45 degrees, fade 120 to 220), its bits clear. NULL
    is ignored. */
 void btbh_gpu_scene_cel_look_defaults(BTBHGPUSceneCelLook *look);
+
+/* RFC 0038 (since 0.47.0): how many effect volumes (BTBH_GPU_SCENE_SURFACE_EFFECT_VOLUME) a frame draws, and at what
+   resolution. Each scene present weighs every instance of the effect volume batches it draws (the call's visibility
+   and each view's letting the batch in): one whose box is off every view's screen is not drawn and not counted; the
+   others are ranked nearest a view's camera first (ties in the batches' order, then the instances'). One whose box's
+   screen rectangle covers at least half_screen_fraction of the frame (when that is above 0; a box the camera is in or
+   beside counts as the whole frame) wants half resolution, any other full. The first full_max wanting full draw at
+   full resolution; the rest, with those wanting half, draw at half resolution up to half_max, nearest first; the
+   rest are not drawn (skipped). Nothing carries from one frame to the next: an instance near the fraction may switch
+   between full and half as the camera moves.
+   What it saves (RFC 0038's table): half resolution costs about a third of full on a large instance (a close inferno
+   5.6 ms at full, 1.6 at half), and a frame with any instance at half pays the half pass's and the composite's fixed
+   part (about 0.1 ms at 1920x1080). A small, far instance gains less at half: to cap many of them, lower half_max (the
+   farthest are skipped) or full_max to 0 (all at half: ten infernos at v2's classic view 2.7 ms at full, 1.0 at
+   half). */
+typedef struct BTBHGPUSceneEffectVolumeBudget {
+    uint32_t full_max;              /* the most instances drawn at full resolution; UINT32_MAX: no limit */
+    uint32_t half_max;              /* the most drawn at half resolution after those; UINT32_MAX: no limit */
+    float half_screen_fraction;     /* 0..1; 0: none by size (only over full_max) */
+    uint32_t flags;                 /* 0 */
+    uint32_t reserved[4];           /* 0 */
+} BTBHGPUSceneEffectVolumeBudget;
+
+/* The budget a window starts with: no limits, half resolution from 15% of the frame. */
+#define BTBH_GPU_SCENE_EFFECT_VOLUME_HALF_SCREEN_FRACTION_DEFAULT 0.15f
+
+/* Sets the effect volume budget the window's following scene presents draw with (present_instances,
+   _with_visibility, present_views, render_to_target and its target views). It is copied at the call and kept until
+   the next call; NULL sets the defaults (btbh_gpu_scene_effect_volume_budget_defaults). Refused with
+   BTBH_GPU_INVALID_ARGUMENT, keeping the budget it had: a NULL window; half_screen_fraction not finite or outside 0..1;
+   flags or reserved not 0. report may be NULL; otherwise only its result and message are written. Call it on the
+   thread that presents, between presents. */
+BTBHGPUResult btbh_gpu_window_scene_set_effect_volume_budget(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneEffectVolumeBudget *budget,
+    BTBHGPUSceneReport *report
+);
+
+/* Fills `budget` with the defaults: full_max and half_max UINT32_MAX, half_screen_fraction
+   BTBH_GPU_SCENE_EFFECT_VOLUME_HALF_SCREEN_FRACTION_DEFAULT, the rest 0. NULL is ignored. */
+void btbh_gpu_scene_effect_volume_budget_defaults(BTBHGPUSceneEffectVolumeBudget *budget);
+
+/* What the window's last scene present (or render) did with its effect volume instances, by the budget above: drawn
+   at full resolution, at half, skipped over the budget, off the screen. All 0 for a frame without effect volumes and
+   before the first present; a present that fails leaves its own counts or 0s. NULL arguments are ignored. */
+typedef struct BTBHGPUSceneEffectVolumeStats {
+    uint32_t full_count;
+    uint32_t half_count;
+    uint32_t skipped_count;
+    uint32_t off_screen_count;
+    uint32_t reserved[4];
+} BTBHGPUSceneEffectVolumeStats;
+
+void btbh_gpu_window_scene_effect_volume_stats(const BTBHGPUWindow *window, BTBHGPUSceneEffectVolumeStats *stats);
 
 /* Defined when btbh_gpu_window_scene_set_cel_look, btbh_gpu_scene_cel_look_defaults, BTBHGPUSceneCelLook, the
    BTBH_GPU_SCENE_CEL_* bits, BTBH_GPU_SCENE_BATCH_NO_CEL and BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS exist (RFC 0036

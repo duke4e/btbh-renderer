@@ -692,6 +692,28 @@ right after that frame's `set_samples`; the jaw bones stay on their clip. The ca
 reads the palettes, so it follows the bent body, and so do FSR 3's motion vectors. bindgen picks up the call and the
 macro. CHIMERA, Tyrian3D and v1 need only a rebuild and draw 0.45.1's frames pixel for pixel.
 
+Next (0.47.0, not released; branch `pilot/effect-volumes`; six new shaders, no struct change): effect volumes for v2's
+set pieces (RFC 0038, `BTBH_GPU_SCENE_HAS_EFFECT_VOLUMES`). A batch of `BTBH_GPU_SCENE_SURFACE_EFFECT_VOLUME` (14) on a
+unit-cube mesh draws one of four raymarched effects from rustlab's SFX Lab (MIT; ship `THIRD_PARTY_NOTICES.md` with the
+shaders) in each instance's box.
+- **Batch.** `surface_parameters0`: [0] the kind (`BTBHGPUSceneEffectVolumeKind`), [1] the quality (0 as 1, or
+  0.25..2), [2] the light floor (0..1; 0.3-0.35 for the waterspout at night), [3] 0; `surface_parameters1` 0.
+  `unlit_enabled` 1..3, `PREMULTIPLIED_ALPHA`, depth `ALWAYS`, cull `FRONT`, no stencil, `instance_buffer` NULL.
+- **Instance.** The matrix places the box (keep the stage's proportions: the ranges and the placement rule are with
+  the kinds), custom x the clock in seconds from the effect's start, colour rgb a tint, colour a the opacity.
+- **Budget.** `btbh_gpu_window_scene_set_effect_volume_budget(window, &budget, &report)`: `full_max`, `half_max`,
+  `half_screen_fraction` (default: no limits, half resolution from 15% of the frame, so a close-up costs about a
+  third). `btbh_gpu_window_scene_effect_volume_stats` gives the last frame's full, half, skipped and off-screen counts
+  (an Experiments row can show them).
+- **Files.** `production_effect_volume.vert`, `production_effect_volume_{inferno,stone_eruption,waterspout,
+  slime_splash}.frag` and `production_effect_volume_composite.frag` beside the other scene files, and
+  `production_post_view.vert` (already shipped).
+- **Not done.** No light on the scene (add a lamp for a fire's glow), no shadows, no fog or lit volumes, no motion
+  vectors (the reactive mask covers it). No phone path: keep them off on mobile.
+- **Cost** (RTX 3070 Ti, 1080p, v2's classic view, per instance at quality 1 / 0.5): inferno 0.27-0.35 / 0.14-0.20 ms,
+  the others 0.05-0.17 / 0.05-0.12; a close inferno 5.6 ms at full, 1.6 at half. RFC 0038 has the table.
+CHIMERA, Tyrian3D and v1 need only a rebuild and draw 0.46.0's frames pixel for pixel.
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025 phase 2, draft),
