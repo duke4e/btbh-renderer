@@ -112,6 +112,9 @@ corners after the world bend, projected by each view that lets the batch in.
   (none when every half batch is `REACTIVE_NONE`), as a transparent batch's.
 - Two views: the composite's bilinear tap within a pixel of the split line reads the other view's half texels (a
   one-pixel seam at most).
+- The prewarm (since 0.47.1, v2's ask after n356): a prewarm with an effect volume batch makes the half target at its
+  render size and its sampler (not with `half_max` 0), which the first half-resolution frame made before (0.14 to
+  0.2 ms). A frame at another render size makes the target again, marked `prewarm_covers` in the lazy creation log.
 
 ### What it does not do
 
@@ -119,7 +122,7 @@ corners after the world bend, projected by each view that lets the batch in.
 - **Shadows:** it casts none and takes none (its lit parts take the sun unshadowed).
 - **Fog and volumes:** it takes no fog and no lit volumes; they don't see it either.
 - **Motion vectors:** it writes none. FSR 3 and the phone TAAU take it through the reactive mask, from its alpha.
-- Also: no radiance cascades source, no cover, no prewarm of the half pass beyond its pipelines.
+- Also: no radiance cascades source, no cover.
 
 ### Licence
 
@@ -181,7 +184,8 @@ an instance a view and one sort.
 
 ## Platforms and testing
 
-- Windows, Vulkan (RTX 3070 Ti): `btbh_gpu_effect_volume_smoke` (CTest; 22 checks, with the validation layers):
+- Windows, Vulkan (RTX 3070 Ti): `btbh_gpu_effect_volume_smoke` (CTest; 22 checks in 0.47.0, with the validation
+  layers):
   - the budget's defaults, refusals and ranking;
   - a batch's refusals (kind, quality, light floor, `[3]`, instance buffer, stencil);
   - a close inferno at half by default and at full with the fraction 0, the two within a quarter of what the effect
@@ -189,7 +193,9 @@ an instance a view and one sort.
   - skipped and behind the camera, the frame without the effect to the byte; a refused budget keeping the old one;
   - one batch's three instances at full, half and skipped against the nearer two, to the byte;
   - the light floor brightening a waterspout at night; a present refusing a floor past 1;
-  - two views (present_views) and FSR 3 in hidden windows.
+  - two views (present_views) and FSR 3 in hidden windows;
+  - since 0.47.1 (26 checks): after a prewarm at a new render size the frame makes nothing a prewarm covers; without
+    one it makes the half target, marked `prewarm_covers`.
 - With a folder, the smoke renders the shots (v2's classic and top-down cameras, day and night, a close-up sheet, the
   light floor at night, full against half) and the bench above.
 - macOS, Metal: the six files cross-compile to MSL in the Windows shader build (`check.ps1` checks SPIR-V and MSL for

@@ -870,6 +870,9 @@ typedef enum BTBHGPUSceneSurfaceVariant {
      *   beside the fast unlit shader the frame's variant picks, and for the half resolution
      *   production_effect_volume_composite.frag and production_post_view.vert beside them. Pipelines of their own, made
      *   by a scene runtime's first effect volume of a kind or by a prewarm with one; a host that draws none opens none.
+     *   Since 0.47.1 that prewarm also makes the half target at its render size and its sampler (unless the window's
+     *   budget has half_max 0), which the first frame with an instance at half resolution made before; a frame at
+     *   another render size makes the target again.
      * - Cost (RTX 3070 Ti, 1920x1080, per instance at v2's classic view, one instance to ten, quality 1 / 0.5):
      *   inferno 0.35-0.27 / 0.20-0.14 ms, stone-eruption 0.09-0.05 / 0.08-0.05, waterspout 0.17-0.10 / 0.12-0.07,
      *   slime-splash 0.13-0.05 / 0.11-0.05. One close up (a camera 4.2 units from it) at full resolution / at half:

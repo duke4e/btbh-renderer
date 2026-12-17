@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- **The prewarm makes the effect volumes' half target** (RFC 0038, asked for by Be The Bullet Hell v2 after n356):
+  `btbh_gpu_window_scene_prewarm` and the other prewarms, given an effect volume batch, make the half-resolution
+  target at their render size and its sampler, unless the window's budget has `half_max` 0. The first frame with an
+  instance at half resolution made them before: 0.14 to 0.2 ms on that frame (v2, RTX 3070 Ti). A frame at another
+  render size still makes the target again, and the lazy creation log now marks it `prewarm_covers` 1;
+  `prewarm_created_count` counts both. No API or shader change; the frames are 0.47.0's to the byte.
+- `btbh_gpu_effect_volume_smoke` checks it (26 checks): after a prewarm at a new render size, the frame makes nothing a
+  prewarm covers; without one, it makes the half target, marked. `tools/check.sh` lists the smoke with the GPU tests
+  (`check.ps1` did in 0.47.0).
+
 ## [0.47.0] — 2026-12-17
 
 0.47.0: effect volumes, for Be The Bullet Hell v2's set pieces (RFC 0038). A new surface variant, a budget call and a

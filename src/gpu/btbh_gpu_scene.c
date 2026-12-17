@@ -21871,6 +21871,25 @@ static bool btbh_gpu_scene_ensure_effect_volume_half_target(
     return true;
 }
 
+/* 0.47.1 (asked for by Be The Bullet Hell v2): whether a prewarm makes the half target and its sampler, which the first
+   frame with an effect volume at half resolution made before (0.14 to 0.2 ms on that frame): a batch draws effect
+   volumes and the window's budget draws some at half resolution (half_max above 0). */
+static bool btbh_gpu_scene_effect_volume_prewarm_half(
+    const BTBHGPUWindow *window,
+    const BTBHGPUSceneGeometryBatch *batches,
+    uint32_t batch_count
+) {
+    if (batches == NULL || btbh_gpu_scene_effect_volume_budget_of(window).half_max == 0u) {
+        return false;
+    }
+    for (uint32_t index = 0u; index < batch_count; ++index) {
+        if (btbh_gpu_effect_volume(&batches[index]) && batches[index].instance_count > 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* The half-resolution pass, before the transparent pass: the half target cleared, then in each view every effect
    volume instance the budget drew at half resolution, in the batches' order, with the view's frame block (as the
    transparent pass fills it, the instances' motion off) and the kind's half pipeline. The viewport is exactly half the
@@ -23728,12 +23747,17 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
        apply first). Each view that draws volumes parts its batches so; a view that draws none draws its flagged ones in
        the second pass, in their order. Every other frame has its steps and phases as before. */
     /* RFC 0038 (0.47.0): the effect volumes' tiers by the window's budget, and the half target for a frame with one at
-       half resolution. */
-    if (!btbh_gpu_scene_effect_volume_tiers(window, runtime, batches, batch_count, scene_visibility, view_frames, views,
-            view_count, instances, post->world_curvature, temporal_active ? post->temporal_reactive_scale : 0.0f,
-            report) ||
-        (runtime->effect_volume_half_count > 0u &&
-         !btbh_gpu_scene_ensure_effect_volume_half_target(window, render_width, render_height, report))) {
+       half resolution (since 0.47.1 a step the prewarm shares: it makes the target at its render size). */
+    bool effect_volumes_ready = btbh_gpu_scene_effect_volume_tiers(window, runtime, batches, batch_count,
+        scene_visibility, view_frames, views, view_count, instances, post->world_curvature,
+        temporal_active ? post->temporal_reactive_scale : 0.0f, report);
+    if (effect_volumes_ready && runtime->effect_volume_half_count > 0u) {
+        btbh_gpu_lazy_creation_prewarm_step(true);
+        effect_volumes_ready = btbh_gpu_scene_ensure_effect_volume_half_target(window, render_width, render_height,
+            report);
+        btbh_gpu_lazy_creation_prewarm_step(false);
+    }
+    if (!effect_volumes_ready) {
         btbh_gpu_scene_cancel_submission(window, command);
         free(bone_offsets);
         return report->result;
@@ -27532,6 +27556,12 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
                 SDL_GetError()
             );
         }
+        return report->result;
+    }
+    /* 0.47.1 (asked for by Be The Bullet Hell v2): the effect volumes' half target at this render size and its
+       sampler, for batches with effect volumes when the window's budget draws some at half resolution. */
+    if (btbh_gpu_scene_effect_volume_prewarm_half(window, batches, batch_count) &&
+        !btbh_gpu_scene_ensure_effect_volume_half_target(window, render_width, render_height, report)) {
         return report->result;
     }
     /* Since 0.13.0, on Vulkan: when the core submitted command buffers since the device's last presented frame (a

@@ -9,7 +9,9 @@
  * within a share of what the effect adds to the frame; skipped by a budget of none (the frame without the effect to
  * the byte, a refused budget keeping it); off the screen behind the camera (the same); three instances of one batch
  * at full, half and skipped, against the two drawn to the byte; the light floor brightening a waterspout at night;
- * a present refusing a floor past 1. In the window: two views (present_views) whose halves match, and FSR 3.
+ * a present refusing a floor past 1. The prewarm (since 0.47.1): after a prewarm at a new render size, the frame
+ * makes nothing a prewarm covers (the half target and its sampler among them); without it, the frame makes the half
+ * target, marked prewarm_covers. In the window: two views (present_views) whose halves match, and FSR 3.
  *
  * shots: v2's cameras (classic: yaw -60, pitch -45, 45 degree lens, about 31 cells across a 16:9 screen; top-down:
  *   yaw 180, pitch -88, 1.2 times nearer, the world bent by 1 / 160), day and night (the waterspout with a light floor
@@ -1180,6 +1182,83 @@ static void check_frames(const Assets *assets) {
     btbh_gpu_texture_destroy(target);
 }
 
+/* The lazy creation log's entries since the last call: how many a prewarm covers, and of those how many are the half
+   target's (its texture or sampler), each printed. */
+static void lazy_entries(const Assets *assets, uint32_t *covered, uint32_t *half_target) {
+    *covered = 0u;
+    *half_target = 0u;
+    static BTBHGPULazyCreationEntry entries[BTBH_GPU_LAZY_CREATION_WINDOW_CAPACITY];
+    uint32_t count = BTBH_GPU_LAZY_CREATION_WINDOW_CAPACITY;
+    while (count == BTBH_GPU_LAZY_CREATION_WINDOW_CAPACITY) {
+        CHECK(btbh_gpu_window_lazy_creation_report(assets->window, entries, BTBH_GPU_LAZY_CREATION_WINDOW_CAPACITY,
+            &count) == BTBH_GPU_OK);
+        for (uint32_t index = 0u; index < count; ++index) {
+            if (entries[index].prewarm_covers == 0u) {
+                continue;
+            }
+            *covered += 1u;
+            *half_target += strstr(entries[index].name, "effect_volume_half_target") != NULL ? 1u : 0u;
+            printf("    made: kind %u, %.3f ms, %s\n", (unsigned)entries[index].kind,
+                (double)entries[index].microseconds / 1000.0, entries[index].name);
+        }
+    }
+}
+
+/* The prewarm (since 0.47.1, asked for by Be The Bullet Hell v2): a close inferno into a target at a render size no
+   frame used yet, prewarmed first (_prewarm_render_to_target with the frame's batches) and not. */
+static void check_prewarm(const Assets *assets) {
+    puts("the prewarm (into a target at a new render size):");
+    set_budget(assets, UINT32_MAX, UINT32_MAX, BTBH_GPU_SCENE_EFFECT_VOLUME_HALF_SCREEN_FRACTION_DEFAULT);
+    btbh_gpu_window_set_lazy_creation_log_enabled(assets->window, 1u);
+    for (int prewarmed = 1; prewarmed >= 0; --prewarmed) {
+        const uint32_t width = prewarmed ? 200u : 224u;
+        const uint32_t height = prewarmed ? 112u : 126u;
+        BTBHGPUTextureReport texture_report;
+        memset(&texture_report, 0, sizeof(texture_report));
+        BTBHGPUTexture *target = btbh_gpu_window_render_target_create(assets->window, width, height,
+            BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
+        CHECK(target != NULL);
+        static Scene scene;
+        close_scene(assets, &scene, BTBH_GPU_SCENE_EFFECT_VOLUME_INFERNO, shot_times[0], 4.2f,
+            (float)width / (float)height, 1.0f);
+        uint32_t covered = 0u;
+        uint32_t half_target = 0u;
+        lazy_entries(assets, &covered, &half_target);
+        if (prewarmed) {
+            BTBHGPUSceneReport report;
+            memset(&report, 0, sizeof(report));
+            const BTBHGPUResult result = btbh_gpu_window_scene_prewarm_render_to_target(
+                assets->window, target,
+                shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+                shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+                shader_paths[8], shader_paths[9], shader_paths[10],
+                SMOKE_SHADER_FORMAT, width, height, &scene.lighting, &scene.post, scene.batches, scene.batch_count,
+                &report);
+            if (result != BTBH_GPU_OK) {
+                fprintf(stderr, "prewarm: %s\n", report.message);
+                exit(1);
+            }
+            printf("  the prewarm made %u GPU objects\n", (unsigned)report.prewarm_created_count);
+            CHECK(report.prewarm_created_count >= 2u);
+            lazy_entries(assets, &covered, &half_target);
+        }
+        render_or_die(assets, target, &scene, width, height, prewarmed ? "prewarmed" : "not prewarmed");
+        expect_stats(assets, 0u, 1u, 0u, 0u, "the close inferno at half resolution");
+        lazy_entries(assets, &covered, &half_target);
+        printf("  %s: the frame made %u things a prewarm covers, %u of them the half target's\n",
+            prewarmed ? "prewarmed" : "not prewarmed", (unsigned)covered, (unsigned)half_target);
+        if (prewarmed) {
+            CHECK(covered == 0u);
+            pass("after a prewarm the frame makes nothing a prewarm covers, the half target among them");
+        } else {
+            CHECK(half_target == 1u);
+            pass("without one the frame makes the half target, marked prewarm_covers");
+        }
+        btbh_gpu_texture_destroy(target);
+    }
+    btbh_gpu_window_set_lazy_creation_log_enabled(assets->window, 0u);
+}
+
 /* The window's frames: two views (present_views) and FSR 3. */
 static void check_window(BTBHGPUDevice *device) {
     puts("the window (hidden):");
@@ -1369,6 +1448,7 @@ int main(int argc, char **argv) {
     if (folder == NULL) {
         check_rules(&assets);
         check_frames(&assets);
+        check_prewarm(&assets);
     } else {
         if (strcmp(mode, "shots") == 0 || strcmp(mode, "all") == 0) {
             shots(&assets, folder);
