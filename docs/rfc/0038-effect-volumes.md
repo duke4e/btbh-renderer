@@ -1,7 +1,7 @@
 # RFC 0038: Effect volumes
 
 - **Status:** Released in v0.47.0 (2026-12-17; the candidate `2bace0acf` on `pilot/effect-volumes`, after the pilot
-  `624062017`). Accepted by
+  `624062017`); the prewarm of the half target in v0.47.1 (2026-12-17). Accepted by
   Be The Bullet Hell v2 on the pilot's shots and costs (through the coordinator, 2026-12-16), with four asks: a cap on
   a close-up's cost and a per-frame budget, a light floor for the waterspout at night, the docs below, and a full gate
   before the tag. The design decisions are the renderer coordinator's.

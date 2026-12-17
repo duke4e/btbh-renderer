@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.47.1] — 2026-12-17
+
+0.47.1: the prewarm makes the effect volumes' half target, for Be The Bullet Hell v2 (its n356 on 0.47.0). No API,
+struct or shader change; frames are 0.47.0's to the byte. The renderer's check on the candidate `3d476a6af` and on the
+release (`check.ps1`, Windows, Vulkan, RTX 3070 Ti): 103/103, 214 shaders.
+
 - **The prewarm makes the effect volumes' half target** (RFC 0038, asked for by Be The Bullet Hell v2 after n356):
   `btbh_gpu_window_scene_prewarm` and the other prewarms, given an effect volume batch, make the half-resolution
   target at their render size and its sampler, unless the window's budget has `half_max` 0. The first frame with an

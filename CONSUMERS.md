@@ -714,7 +714,7 @@ shaders) in each instance's box.
   the others 0.05-0.17 / 0.05-0.12; a close inferno 5.6 ms at full, 1.6 at half. RFC 0038 has the table.
 CHIMERA, Tyrian3D and v1 need only a rebuild and draw 0.46.0's frames pixel for pixel.
 
-Next (0.47.1, not released; branch `feature/0.47.1-effect-volume-prewarm`; no API, struct or shader change): the
+In 0.47.1 (`v0.47.1`, 2026-12-17; no API, struct or shader change): the
 prewarm makes the effect volumes' half target. Prewarm with the frames' batches (effect volumes included) at their
 render size, as for every other target, and the first half-resolution frame makes nothing (0.14 to 0.2 ms on v2's
 n356 before). A budget with `half_max` 0 skips it. Nothing else changes: frames are 0.47.0's to the byte.
