@@ -31,6 +31,9 @@
  *   without a flow too (a counts as 0 beyond the map).
  * - Foam: b 255 takes the lit plane toward white (brighter with foam 1 than 0.5, both brighter than none); on the water
  *   surface it whitens the crests.
+ * - PIXEL_WATER's mask below a coordinate of 0 (since 0.47.2, found by Tyrian3D): with a mask whose sizes aren't
+ *   powers of two (50 x 44), the plane (its coordinate -1.5..1.5) draws as with its coordinate two whole textures on
+ *   (0.5..3.5).
  * - Refusals through the present, naming the batch and water_flow: the map NULL, sRGB, a 2D array, another window's;
  *   world_to_uv, speed_scale, period, strength, foam, time not finite, period 0; flags, reserved; a flow beside a
  *   world-detail texture or a table with map_layers; on a refracting batch; with either cover bit (the window without
@@ -1231,6 +1234,51 @@ static void check_foam(SmokeWindow *smoke) {
     btbh_gpu_texture_destroy(foamy);
 }
 
+/* PIXEL_WATER's mask where the plane's coordinate is below 0 (since 0.47.2, found by Tyrian3D on NVIDIA's Vulkan
+   driver): the mask is read by texel (smooth_water_mask), wrapped by the shader, so a mask that repeats draws the same
+   with the coordinate a whole number of textures on. The plane's coordinate runs -1.5..1.5: more than half of it reads
+   texels below 0. The mask's sizes aren't powers of two (50 x 44, in 10 x 11 texel blocks), where a remainder taken
+   unsigned differs from the signed one (with a power of two the two agree, which hid it in the gallery's 64 x 64
+   shore). */
+static void check_mask_wrap(SmokeWindow *smoke) {
+    enum { MASK_WIDTH = 50, MASK_HEIGHT = 44 };
+    static uint8_t pixels[MASK_WIDTH * MASK_HEIGHT * 4];
+    static const uint8_t blocks[4][5] = {
+        { 1u, 0u, 0u, 1u, 0u }, { 0u, 1u, 0u, 0u, 1u }, { 1u, 1u, 0u, 1u, 0u }, { 0u, 0u, 1u, 0u, 0u },
+    };
+    for (uint32_t y = 0u; y < MASK_HEIGHT; ++y) {
+        for (uint32_t x = 0u; x < MASK_WIDTH; ++x) {
+            uint8_t *texel = &pixels[(y * MASK_WIDTH + x) * 4u];
+            texel[0] = 255u;
+            texel[1] = 140u;
+            texel[2] = blocks[y / 11u][x / 10u] != 0u ? 255u : 0u;
+            texel[3] = 255u;
+        }
+    }
+    BTBHGPUTextureReport texture_report;
+    memset(&texture_report, 0, sizeof(texture_report));
+    BTBHGPUTexture *mask = btbh_gpu_window_texture_create_rgba8_ex(smoke->window, pixels, MASK_WIDTH, MASK_HEIGHT, 0u,
+        BTBH_GPU_TEXTURE_FILTER_LINEAR, BTBH_GPU_TEXTURE_WRAP_REPEAT, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR,
+        &texture_report);
+    assert(mask != NULL);
+    const Options options = { .name = "mask-wrap", .shadows = SHADOWS_NONE, .surface = SURFACE_PIXEL_WATER };
+    static Scene scene;
+    uint8_t *pictures[2];
+    for (uint32_t moved = 0u; moved < 2u; ++moved) {
+        build_scene(smoke, &options, NULL, moved != 0u ? 2.0f : 0.0f, moved != 0u ? 2.0f : 0.0f, &scene);
+        scene.batches[scene.plane_batch].orm_texture = mask;
+        pictures[moved] = render(smoke, &scene);
+        dump(options.name, moved != 0u ? "moved" : "below-zero", pictures[moved]);
+    }
+    const Difference difference = compare_pictures(pictures[0], pictures[1]);
+    printf("PIXEL_WATER's mask (50 x 44) below a coordinate of 0 against two whole textures on: %u px differ (%u by "
+        "more than %d, largest %d)\n", difference.any, difference.differing, PIXEL_TOLERANCE, difference.largest);
+    assert(difference.differing == 0u);
+    free(pictures[0]);
+    free(pictures[1]);
+    btbh_gpu_texture_destroy(mask);
+}
+
 static void expect_refused(SmokeWindow *smoke, Scene *scene, const char *what, const char *needle) {
     BTBHGPUSceneReport report;
     const BTBHGPUResult result = render_with(smoke, scene, &report);
@@ -1912,6 +1960,7 @@ int main(void) {
         check_lean(&smoke);
         check_moving(&smoke);
         check_foam(&smoke);
+        check_mask_wrap(&smoke);
         static SmokeWindow other;
         open_smoke_window(&other, device, "BTBH water flow smoke (another window)", BTBH_GPU_SMOKE_SHADER_DIR);
         check_refusals(&smoke, &other);

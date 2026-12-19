@@ -547,8 +547,18 @@ float smooth_water_mask(float2 texture_coordinate)
     const float2 texel = texture_coordinate * float2(size) - 0.5f;
     const float2 base = floor(texel);
     const float2 f = texel - base;
-    const int2 i0 = ((int2(base) % size) + size) % size;
-    const int2 i1 = (i0 + 1) % size;
+    // The wrap, in float and by comparison (since 0.47.2; found by Tyrian3D): base is below 0 for any coordinate under
+    // half a texel, and an integer remainder of a negative value isn't safe. "((int2(base) % size) + size) % size"
+    // compiles to signed remainders (OpSRem), but on NVIDIA's Vulkan driver it gave the right texel below 0 only for a
+    // size that is a power of two (as an unsigned remainder does): with another size the mask was read from elsewhere
+    // (a line of water across a shore where a ring texture comes round; the half of a plane whose coordinate is below
+    // 0). The division can round a whole turn either way, so the result is brought into 0..size - 1 by comparison.
+    const float2 extent = float2(size);
+    int2 i0 = int2(base - floor(base / extent) * extent);
+    i0 = select(i0 < 0, i0 + size, i0);
+    i0 = select(i0 >= size, i0 - size, i0);
+    const int2 next = i0 + 1;
+    const int2 i1 = select(next >= size, next - size, next);
     const float m00 = orm_texture.Load(int3(i0.x, i0.y, 0)).b;
     const float m10 = orm_texture.Load(int3(i1.x, i0.y, 0)).b;
     const float m01 = orm_texture.Load(int3(i0.x, i1.y, 0)).b;

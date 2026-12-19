@@ -692,7 +692,10 @@ typedef enum BTBHGPUSceneSurfaceVariant {
     // Procedural water where the ORM texture's blue channel says, instead of the texture (also
     // unlit surfaces): surface_parameters0 x = wave scale, y = highlight strength, z = sharpness;
     // surface_parameters1 rgb = the water's colour (linear), w = how much of the texture's detail
-    // shows in it.
+    // shows in it. The mask is read by texel and wraps, whatever the texture's wrap mode. Before
+    // 0.47.2, with a texture whose width or height isn't a power of two, the mask at a coordinate
+    // below half a texel (or below 0) could be read from another texel (seen on NVIDIA's Vulkan
+    // driver): a line of water or shore where the texture comes round.
     BTBH_GPU_SCENE_SURFACE_PIXEL_WATER = 9,
     /* Screen-space refraction: drawn after every other batch, depth-tested without writing depth, it shows
      * the scene as it was before the first refracting batch, seen through a flowing displacement. Needs

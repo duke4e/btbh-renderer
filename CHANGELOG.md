@@ -6,6 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- **PIXEL_WATER's mask at a coordinate below zero, with a texture whose size isn't a power of two** (found by
+  Tyrian3D on NVIDIA's Vulkan driver: a one-pixel line of water across sand, or of dark tiles across the sea, where
+  its terrain's ring texture comes round; 13 QA reports). `smooth_water_mask` (`production_model.frag.hlsl`) reads the
+  mask by texel and wrapped it with `((int2(base) % size) + size) % size`, where `base` is -1 for a coordinate within
+  half a texel of 0 and lower for a coordinate below 0. The compiled shader asks for signed remainders (OpSRem), but
+  the driver's result was right only for a power-of-two size (as an unsigned remainder is), so with another size the
+  mask was read from elsewhere. It now wraps in float and brings the result into range by comparison: no integer
+  remainder of a value that can be negative.
+  - Reproduced on the RTX 3070 Ti: a 50 x 44 mask on a plane whose coordinate runs -1.5..1.5, against the same plane
+    two whole textures on: 5,528 of 25,600 px differed by more than 6 levels (largest 120) before; 5 px by 1 level
+    after. `btbh_gpu_water_flow_smoke` checks it.
+  - With a power-of-two mask, and wherever the coordinate is half a texel or more above 0, the texels read are the
+    same: the water flow smoke's 19 gallery scenes (PIXEL_WATER on a 64 x 64 mask at negative coordinates among them)
+    draw byte for byte as with 0.47.1's shaders.
+  - 60 of the 214 compiled files change (every scene fragment file with the surface: `production_model*.frag` but the
+    lean and unlit ones); a host ships the new set. No API or struct change.
+  - Checked for the same pattern: the radiance cascades' `directional_source` (`production_hrc_trace.comp`,
+    `_finish.comp`) takes a remainder of a value that can be -1, by a constant 64, where both remainders agree; left
+    as it is.
+- The stencil mask Tyrian3D reported with it (two batches of one stencil variant with different `stencil_mask` values
+  drew with one pipeline's mask, on 0.27.0) is 0.28.1's fix: a mask other than 0xff with the stencil on is refused.
+
 ## [0.47.1] — 2026-12-17
 
 0.47.1: the prewarm makes the effect volumes' half target, for Be The Bullet Hell v2 (its n356 on 0.47.0). No API,
