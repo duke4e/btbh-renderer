@@ -719,8 +719,7 @@ prewarm makes the effect volumes' half target. Prewarm with the frames' batches 
 render size, as for every other target, and the first half-resolution frame makes nothing (0.14 to 0.2 ms on v2's
 n356 before). A budget with `half_max` 0 skips it. Nothing else changes: frames are 0.47.0's to the byte.
 
-Next (0.47.2, not released; branch `fix/0.47.2-water-mask-wrap`; 60 compiled shader files change, no API or struct
-change): PIXEL_WATER's mask is read right at a coordinate below zero when its texture's size isn't a power of two (on
+In 0.47.2 (`v0.47.2`, 2026-12-19; 60 compiled shader files change, no API or struct change): PIXEL_WATER's mask is read right at a coordinate below zero when its texture's size isn't a power of two (on
 NVIDIA's Vulkan driver it was read from another texel there). Ship the new shader set. Frames change only where such a
 mask was read wrong: with power-of-two ORM textures on pixel water nothing does (v2 and CHIMERA: a 0 px run against
 0.47.1 tells). Tyrian3D's workaround (the coordinate moved a whole texture on) can stay or go.

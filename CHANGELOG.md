@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.47.2] — 2026-12-19
+
+0.47.2: PIXEL_WATER's mask read right at a coordinate below zero with a texture whose size isn't a power of two, for
+Tyrian3D. 60 of the 214 compiled shader files change; no API or struct change. The renderer's check on the candidate
+`d7a6d9e02` and on the release (`check.ps1`, Windows, Vulkan, RTX 3070 Ti): 103/103, 214 shaders. Not run on a Mac or
+a phone (nor was 0.47.0's or 0.47.1's Mac check, which is with the owner).
+
 - **PIXEL_WATER's mask at a coordinate below zero, with a texture whose size isn't a power of two** (found by
   Tyrian3D on NVIDIA's Vulkan driver: a one-pixel line of water across sand, or of dark tiles across the sea, where
   its terrain's ring texture comes round; 13 QA reports). `smooth_water_mask` (`production_model.frag.hlsl`) reads the
