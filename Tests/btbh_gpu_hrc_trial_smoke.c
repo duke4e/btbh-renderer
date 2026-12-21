@@ -273,6 +273,7 @@ typedef struct Options {
     BTBHGPUSceneRadianceCascadesTier tier;
     bool additive;
     uint8_t source_tops;
+    bool tall; /* the field's occluders too high for a ray piece to climb over */
 } Options;
 
 typedef struct Scene {
@@ -348,7 +349,7 @@ static void add_emitter(Scene *scene, float x, float y, float z, float radius, f
 
 /* The occlusion field as Be The Bullet Hell v2 writes it (btbh_gpu_rc_tops_smoke.c, build_field): 0 and the house's
    top where a texel's centre is in a house, elsewhere the distance to the nearest inside centre, and its top. */
-static void build_field(Scene *scene, float origin_x, float origin_z, float cell, uint32_t size) {
+static void build_field(Scene *scene, float origin_x, float origin_z, float cell, uint32_t size, bool tall) {
     static uint8_t inside[FIELD_MAX * FIELD_MAX];
     for (uint32_t texel = 0u; texel < size * size; ++texel) {
         const float x = origin_x + ((float)(texel % size) + 0.5f) * cell;
@@ -377,7 +378,7 @@ static void build_field(Scene *scene, float origin_x, float origin_z, float cell
             }
         }
         scene->samples[texel * 2u] = nearest < 1.0e6f ? sqrtf(nearest) : 1.0e6f;
-        scene->samples[texel * 2u + 1u] = top;
+        scene->samples[texel * 2u + 1u] = tall ? 1000.0f : top;
     }
 }
 
@@ -400,8 +401,9 @@ static void build_scene(BTBHGPUCustomMesh *cube, const Options *options, uint32_
 
     add_box(scene, cube_batch(cube), -24.0f, -0.5f, -24.0f, 24.0f, 0.0f, 24.0f, 0.55f);
     if (options->place == PLACE_PILLARS) {
-        /* One light two texels wide (High), and pillars a texel (Low: a unit) wide at uneven angles round it. */
-        add_emitter(scene, 0.25f, 0.3f, 0.25f, 0.5f, 12.0f, 1.0f, 0.75f, 0.45f);
+        /* One light three texels wide, and pillars a unit wide at uneven angles round it. */
+        add_emitter(scene, 0.25f, 0.3f, 0.25f, options->tier == BTBH_GPU_SCENE_RC_LOW ? 1.5f : 0.75f, 12.0f, 1.0f, 0.75f,
+            0.45f);
         static const float pillars[7][2] = {
             { 3.0f, 1.0f }, { 2.0f, -4.0f }, { -3.0f, -2.0f }, { -5.0f, 3.0f }, { 1.0f, 5.0f }, { 6.0f, -3.0f },
             { -1.0f, -6.0f }
@@ -465,7 +467,7 @@ static void build_scene(BTBHGPUCustomMesh *cube, const Options *options, uint32_
     const float half = 0.5f * cell * (float)size;
     const float origin_x = -half + cell * (frame >= 3u ? 1.0f : 0.0f);
     const float origin_z = -half - cell * (frame >= 5u ? 2.0f : 0.0f);
-    build_field(scene, origin_x, origin_z, cell, size);
+    build_field(scene, origin_x, origin_z, cell, size, options->tall);
     cascades->occlusion_cascade_count = 1u;
     cascades->occlusion_cascades[0].origin_world_x = origin_x;
     cascades->occlusion_cascades[0].origin_world_z = origin_z;
@@ -507,14 +509,16 @@ static void render(SmokeWindow *smoke, const Options *options, uint32_t frame) {
     build_scene(smoke->cube, options, frame, &scene);
     BTBHGPUSceneReport report;
     memset(&report, 0, sizeof(report));
-    const BTBHGPUResult result = btbh_gpu_window_scene_render_to_target(
+    /* A kept view: a plain render to a target has no cascades' history, and the fresh fans only exist with one. */
+    const BTBHGPUSceneTargetView view = { .view_id = 1u };
+    const BTBHGPUResult result = btbh_gpu_window_scene_render_to_target_view(
         smoke->window, smoke->target,
         shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3], shader_paths[4], shader_paths[5],
         shader_paths[6], shader_paths[7], shader_paths[8], shader_paths[9], shader_paths[10],
         SMOKE_SHADER_FORMAT, smoke->width, smoke->height,
         scene.camera.view_projection, scene.camera.right, scene.camera.up, scene.camera.position,
         &scene.lighting, &scene.post, &scene.instances[0][0], scene.count, scene.count, scene.batches,
-        NULL, NULL, scene.count, 12u, 14u, 20u, 255u, &report
+        NULL, NULL, scene.count, 12u, 14u, 20u, 255u, &view, &report
     );
     if (result != BTBH_GPU_OK || report.radiance_cascades.active_tier != options->tier) {
         fprintf(stderr, "%s: result %d, cascades tier %d (fallback %d): %s\n", options->name, (int)result,
@@ -522,6 +526,12 @@ static void render(SmokeWindow *smoke, const Options *options, uint32_t frame) {
     }
     assert(result == BTBH_GPU_OK);
     assert(report.radiance_cascades.active_tier == options->tier);
+    /* Every frame but a sequence's first has a history, or what is compared and measured isn't what it says. */
+    const uint32_t history = report.radiance_cascades.pass_telemetry.temporal_history_valid;
+    if (history != (frame > 0u ? 1u : 0u)) {
+        fprintf(stderr, "%s: frame %u: history %u\n", options->name, frame, history);
+    }
+    assert(history == (frame > 0u ? 1u : 0u));
 }
 
 /* ------------------------------------------------------------------------------------------------- bytes */
@@ -638,8 +648,9 @@ static void write_quality(SmokeWindow *smoke, const char *directory) {
             .name = (index & 2u) != 0u ? "city" : "pillars",
             .place = (index & 2u) != 0u ? PLACE_CITY : PLACE_PILLARS,
             .tier = (index & 1u) != 0u ? BTBH_GPU_SCENE_RC_HIGH : BTBH_GPU_SCENE_RC_LOW,
-            .source_tops = 1u,
+            .source_tops = 0u,
             .additive = true,
+            .tall = true,
         };
         for (uint32_t mode = 0u; mode < 4u; ++mode) {
             char path[1200];
