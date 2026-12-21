@@ -10,7 +10,8 @@ All notable changes to this project are documented here. The format follows
 
 0.48.0: cheaper radiance cascades at HIGH and partly opaque media in their field (RFC 0039), for v2's glow lighting.
 Four of the 214 compiled shader files change; a new call and struct, no existing struct changed. The renderer's check
-(`check.ps1`, Windows, Vulkan, RTX 3070 Ti): @GATE@. Not run on a Mac or a phone (nor was 0.47.0's to 0.47.2's Mac
+on the
+candidate `2f593a515` (`check.ps1`, Windows, Vulkan, RTX 3070 Ti): 104/104, 214 shaders. Not run on a Mac or a phone (nor was 0.47.0's to 0.47.2's Mac
 check, which is with the owner).
 
 - **The cascades work on the fans a frame reads.** With a valid temporal history the finish reads two of the four fans,
