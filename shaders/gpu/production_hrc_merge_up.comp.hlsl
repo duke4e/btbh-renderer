@@ -11,9 +11,15 @@ cbuffer HRCMergeUpUniforms : register(b0, space2)
     uint direction_count;
     uint previous_direction_count;
     uint segment_height;
-    uint padding0;
-    uint2 padding1;
+    // production_hrc_fresh_fans.hlsli
+    uint fresh_fans;
+    // The HRC trial (BTBH_GPU_HRC_TENT): the weight of each of the two bent paths at an even slope; 0: the straight
+    // path alone.
+    float tent_weight;
+    uint padding;
 };
+
+#include "production_hrc_fresh_fans.hlsli"
 
 float4 over_fluence(float4 near_value, float4 far_value)
 {
@@ -45,8 +51,9 @@ float4 load_previous(int2 cell, uint direction, uint segment)
 }
 
 [numthreads(8, 8, 1)]
-void main(uint3 dispatch_id : SV_DispatchThreadID)
+void main(uint3 group_texel : SV_DispatchThreadID)
 {
+    const uint2 dispatch_id = hrc_fresh_texel(group_texel.xy, fresh_fans, segment_height);
     if (any(dispatch_id.xy >= output_atlas_resolution))
     {
         return;
@@ -71,6 +78,23 @@ void main(uint3 dispatch_id : SV_DispatchThreadID)
             load_previous(previous_cell, previous_direction, segment),
             load_previous(midpoint, previous_direction, segment)
         );
+        // An odd slope averages two paths whose midpoints lie half a row either side of the line, a spread of 1/4
+        // row^2; an even one takes the straight path alone, so an error stays on the slopes with short binary digits
+        // (1/2, 1/4, 1/8) and draws spokes there. Two more paths, bent by a whole row each way, weighted w each, give
+        // even slopes a spread of 2 w row^2: 1/4 with w = 1/8. The fan's two edge slopes have no steeper half to bend
+        // through and stay straight.
+        if (tent_weight > 0.0f && direction > 0u && direction < direction_count)
+        {
+            const float4 lower = over_fluence(
+                load_previous(previous_cell, previous_direction - 1u, segment),
+                load_previous(midpoint - int2(0, 1), previous_direction + 1u, segment)
+            );
+            const float4 upper = over_fluence(
+                load_previous(previous_cell, previous_direction + 1u, segment),
+                load_previous(midpoint + int2(0, 1), previous_direction - 1u, segment)
+            );
+            value = value * (1.0f - 2.0f * tent_weight) + (lower + upper) * tent_weight;
+        }
     }
     else
     {

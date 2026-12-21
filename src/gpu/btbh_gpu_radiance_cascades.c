@@ -512,6 +512,9 @@ typedef struct BTBHGPUHRCTraceUniforms {
     float secondary_directional_color_lobe[4];
     float sky_top_energy[4];
     float sky_horizon_curve[4];
+    /* The HRC trial (production_hrc_fresh_fans.hlsli). */
+    uint32_t fresh_fans;
+    uint32_t padding[3];
 } BTBHGPUHRCTraceUniforms;
 
 typedef struct BTBHGPUHRCMergeUpUniforms {
@@ -522,8 +525,10 @@ typedef struct BTBHGPUHRCMergeUpUniforms {
     uint32_t direction_count;
     uint32_t previous_direction_count;
     uint32_t segment_height;
-    uint32_t padding0;
-    uint32_t padding1[2];
+    /* The HRC trial. */
+    uint32_t fresh_fans;
+    float tent_weight;
+    uint32_t padding;
 } BTBHGPUHRCMergeUpUniforms;
 
 typedef struct BTBHGPUHRCMergeDownUniforms {
@@ -535,7 +540,9 @@ typedef struct BTBHGPUHRCMergeDownUniforms {
     uint32_t next_direction_count;
     uint32_t segment_height;
     uint32_t next_radiance_valid;
-    uint32_t padding[3];
+    /* The HRC trial. */
+    uint32_t fresh_fans;
+    uint32_t padding[2];
 } BTBHGPUHRCMergeDownUniforms;
 
 typedef struct BTBHGPUHRCReprojectUniforms {
@@ -646,7 +653,7 @@ _Static_assert(
     "RC GPU emitter stride must match StructuredBuffer layout"
 );
 
-_Static_assert(sizeof(BTBHGPUHRCTraceUniforms) == 176u,
+_Static_assert(sizeof(BTBHGPUHRCTraceUniforms) == 192u,
     "HRC trace uniform block must match shader layout");
 _Static_assert(sizeof(BTBHGPUHRCMergeUpUniforms) == 48u,
     "HRC merge-up uniform block must match shader layout");
@@ -662,6 +669,64 @@ _Static_assert(sizeof(BTBHGPUHRCResolveUniforms) == 336u,
     "HRC resolve uniform block must match shader layout");
 _Static_assert(sizeof(BTBHGPUHRCReconstructUniforms) == 96u,
     "HRC reconstruct uniform block must match shader layout");
+
+/* ------------------------------------------------------------------------------------------------ the HRC trial
+   Experimental switches, read with SDL_getenv once an encode and a prepare; none set draws as before.
+   - BTBH_GPU_HRC_FRESH=1: with a valid temporal history the trace and the merges work on the two fans the frame's
+     finish reads (production_hrc_fresh_fans.hlsli). The other two were computed and never read.
+   - BTBH_GPU_HRC_TENT=1 or 2: even slopes average three paths in merge up (production_hrc_merge_up.comp), the two bent
+     ones weighted 1/8 (1) or 1/4 (2) each.
+   Measuring tools:
+   - BTBH_GPU_HRC_REFERENCE=1: brute force in the finish's place (production_hrc_reference.comp), no history.
+   - BTBH_GPU_HRC_BENCH=N: after the frame's cascades, replays each of their dispatches N times in a command buffer of
+     its own, waits for it, and prints the milliseconds of one (less an empty command buffer's) on stderr.
+   - BTBH_GPU_HRC_DUMP=<file>: writes the finish's quadrants and the history the frame wrote (RGBA16F, both atlases). */
+typedef struct BTBHGPUHRCTrialSwitches {
+    bool fresh;
+    bool reference;
+    float tent_weight;
+    uint32_t bench;
+    const char *dump;
+} BTBHGPUHRCTrialSwitches;
+
+static uint32_t btbh_gpu_hrc_trial_number(const char *name) {
+    const char *value = SDL_getenv(name);
+    const int number = value != NULL ? SDL_atoi(value) : 0;
+    return number > 0 ? (uint32_t)number : 0u;
+}
+
+static BTBHGPUHRCTrialSwitches btbh_gpu_hrc_trial_switches(void) {
+    BTBHGPUHRCTrialSwitches switches;
+    switches.fresh = btbh_gpu_hrc_trial_number("BTBH_GPU_HRC_FRESH") != 0u;
+    switches.reference = btbh_gpu_hrc_trial_number("BTBH_GPU_HRC_REFERENCE") != 0u;
+    const uint32_t tent = btbh_gpu_hrc_trial_number("BTBH_GPU_HRC_TENT");
+    switches.tent_weight = tent == 0u ? 0.0f : tent == 1u ? 0.125f : 0.25f;
+    switches.bench = SDL_min(btbh_gpu_hrc_trial_number("BTBH_GPU_HRC_BENCH"), 4096u);
+    const char *dump = SDL_getenv("BTBH_GPU_HRC_DUMP");
+    switches.dump = dump != NULL && dump[0] != '\0' ? dump : NULL;
+    return switches;
+}
+
+#define BTBH_GPU_HRC_BENCH_MAX_DISPATCHES 40u
+#define BTBH_GPU_HRC_BENCH_MAX_SAMPLERS 8u
+#define BTBH_GPU_HRC_BENCH_MAX_UNIFORMS 512u
+
+typedef struct BTBHGPUHRCBenchDispatch {
+    char label[56];
+    SDL_GPUComputePipeline *pipeline;
+    SDL_GPUTexture *output;
+    SDL_GPUTextureSamplerBinding samplers[BTBH_GPU_HRC_BENCH_MAX_SAMPLERS];
+    uint32_t sampler_count;
+    uint8_t uniforms[BTBH_GPU_HRC_BENCH_MAX_UNIFORMS];
+    uint32_t uniform_size;
+    uint32_t width;
+    uint32_t height;
+} BTBHGPUHRCBenchDispatch;
+
+/* The frame's dispatches, in order, while BTBH_GPU_HRC_BENCH runs (one encode at a time; a measuring tool). */
+static BTBHGPUHRCBenchDispatch btbh_gpu_hrc_bench_dispatches[BTBH_GPU_HRC_BENCH_MAX_DISPATCHES];
+static uint32_t btbh_gpu_hrc_bench_count;
+static bool btbh_gpu_hrc_bench_recording;
 
 typedef struct BTBHGPUSceneRadianceCascadesComposeUniforms {
     uint32_t debug_view;
@@ -1614,6 +1679,12 @@ void btbh_gpu_radiance_cascades_runtime_release(
         SDL_ReleaseGPUSampler(device, runtime->sampler);
         runtime->sampler = NULL;
     }
+    SDL_ReleaseGPUSampler(device, runtime->hrc_point_sampler);
+    runtime->hrc_point_sampler = NULL;
+    if (runtime->hrc_reference_pipeline != NULL) {
+        SDL_ReleaseGPUComputePipeline(device, runtime->hrc_reference_pipeline);
+        runtime->hrc_reference_pipeline = NULL;
+    }
     if (runtime->emitter_buffer != NULL) {
         SDL_ReleaseGPUBuffer(device, runtime->emitter_buffer);
         runtime->emitter_buffer = NULL;
@@ -1703,7 +1774,11 @@ static bool btbh_gpu_radiance_cascades_ensure_pipelines(
     char *message,
     size_t message_capacity
 ) {
-    if (runtime->hrc_trace_pipeline != NULL &&
+    const BTBHGPUHRCTrialSwitches trial = btbh_gpu_hrc_trial_switches();
+    runtime->trial_device = device;
+    if ((!trial.fresh || runtime->hrc_point_sampler != NULL) &&
+        (!trial.reference || runtime->hrc_reference_pipeline != NULL) &&
+        runtime->hrc_trace_pipeline != NULL &&
         runtime->hrc_merge_up_pipeline != NULL &&
         runtime->hrc_merge_down_pipeline != NULL &&
         runtime->hrc_reproject_pipeline != NULL &&
@@ -1771,7 +1846,15 @@ static bool btbh_gpu_radiance_cascades_ensure_pipelines(
     if (runtime->sampler == NULL) {
         runtime->sampler = SDL_CreateGPUSampler(device, &sampler_info);
     }
-    if (runtime->sampler == NULL) {
+    if (trial.fresh && runtime->hrc_point_sampler == NULL) {
+        /* The merges read texel centres: the same values, and never a neighbour's row that a frame left unwritten. */
+        SDL_GPUSamplerCreateInfo point_info = sampler_info;
+        point_info.min_filter = SDL_GPU_FILTER_NEAREST;
+        point_info.mag_filter = SDL_GPU_FILTER_NEAREST;
+        runtime->hrc_point_sampler = SDL_CreateGPUSampler(device, &point_info);
+    }
+    if (runtime->sampler == NULL ||
+        (trial.fresh && runtime->hrc_point_sampler == NULL)) {
         btbh_gpu_radiance_cascades_message(
             message,
             message_capacity,
@@ -2045,6 +2128,17 @@ static bool btbh_gpu_radiance_cascades_ensure_pipelines(
             *failure_reason = shader_loaded
                 ? BTBH_GPU_SCENE_RC_FALLBACK_PIPELINE_CREATION_FAILED
                 : BTBH_GPU_SCENE_RC_FALLBACK_SHADER_UNAVAILABLE;
+            return false;
+        }
+    }
+    if (trial.reference && runtime->hrc_reference_pipeline == NULL) {
+        (void)snprintf(filename, sizeof(filename), "production_hrc_reference.comp.%s", extension);
+        if (btbh_gpu_radiance_cascades_sibling_path(post_fragment_shader_path, filename, path)) {
+            runtime->hrc_reference_pipeline = btbh_gpu_radiance_cascades_create_compute_pipeline(
+                device, path, shader_format, 5u, &shader_loaded, message, message_capacity);
+        }
+        if (runtime->hrc_reference_pipeline == NULL) {
+            *failure_reason = BTBH_GPU_SCENE_RC_FALLBACK_SHADER_UNAVAILABLE;
             return false;
         }
     }
@@ -3036,6 +3130,148 @@ static bool btbh_gpu_radiance_cascades_dispatch_with_cycle(
     return true;
 }
 
+static void btbh_gpu_hrc_bench_record(
+    const char *label,
+    SDL_GPUComputePipeline *pipeline,
+    SDL_GPUTexture *output,
+    const SDL_GPUTextureSamplerBinding *samplers,
+    uint32_t sampler_count,
+    const void *uniforms,
+    uint32_t uniform_size,
+    uint32_t width,
+    uint32_t height
+) {
+    if (!btbh_gpu_hrc_bench_recording ||
+        btbh_gpu_hrc_bench_count >= BTBH_GPU_HRC_BENCH_MAX_DISPATCHES ||
+        sampler_count > BTBH_GPU_HRC_BENCH_MAX_SAMPLERS ||
+        uniform_size > BTBH_GPU_HRC_BENCH_MAX_UNIFORMS) {
+        return;
+    }
+    BTBHGPUHRCBenchDispatch *entry = &btbh_gpu_hrc_bench_dispatches[btbh_gpu_hrc_bench_count++];
+    (void)SDL_strlcpy(entry->label, label, sizeof(entry->label));
+    entry->pipeline = pipeline;
+    entry->output = output;
+    (void)memcpy(entry->samplers, samplers, sampler_count * sizeof(samplers[0]));
+    entry->sampler_count = sampler_count;
+    (void)memcpy(entry->uniforms, uniforms, uniform_size);
+    entry->uniform_size = uniform_size;
+    entry->width = width;
+    entry->height = height;
+}
+
+/* Submits, waits, and gives the milliseconds from the submit to its fence; below 0 when the GPU failed. */
+static double btbh_gpu_hrc_trial_submit_and_wait(SDL_GPUDevice *device, SDL_GPUCommandBuffer *command) {
+    const uint64_t started = SDL_GetTicksNS();
+    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+    if (fence == NULL) {
+        return -1.0;
+    }
+    const bool waited = SDL_WaitForGPUFences(device, true, &fence, 1u);
+    const double milliseconds = (double)(SDL_GetTicksNS() - started) / 1000000.0;
+    SDL_ReleaseGPUFence(device, fence);
+    return waited ? milliseconds : -1.0;
+}
+
+static double btbh_gpu_hrc_bench_replay(
+    SDL_GPUDevice *device,
+    const BTBHGPUHRCBenchDispatch *entry,
+    uint32_t repeats
+) {
+    SDL_GPUCommandBuffer *command = SDL_AcquireGPUCommandBuffer(device);
+    if (command == NULL) {
+        return -1.0;
+    }
+    /* No cycling: the output is the texture the later dispatches read, and a replay writes what is in it already. */
+    for (uint32_t repeat = 0u; entry != NULL && repeat < repeats; ++repeat) {
+        (void)btbh_gpu_radiance_cascades_dispatch_with_cycle(
+            command, entry->pipeline, entry->output, entry->samplers, entry->sampler_count,
+            entry->uniforms, entry->uniform_size, entry->width, entry->height, false);
+    }
+    return btbh_gpu_hrc_trial_submit_and_wait(device, command);
+}
+
+static bool btbh_gpu_hrc_trial_dump(
+    SDL_GPUDevice *device,
+    SDL_GPUTexture *const textures[2],
+    uint32_t width,
+    uint32_t height,
+    const char *path
+) {
+    const uint32_t size = width * height * 8u;
+    const SDL_GPUTransferBufferCreateInfo info = {
+        .usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, .size = size * 2u
+    };
+    SDL_GPUTransferBuffer *transfer = SDL_CreateGPUTransferBuffer(device, &info);
+    SDL_GPUCommandBuffer *command = transfer != NULL ? SDL_AcquireGPUCommandBuffer(device) : NULL;
+    if (command == NULL) {
+        SDL_ReleaseGPUTransferBuffer(device, transfer);
+        return false;
+    }
+    SDL_GPUCopyPass *pass = SDL_BeginGPUCopyPass(command);
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        const SDL_GPUTextureRegion region = {
+            .texture = textures[index], .w = width, .h = height, .d = 1u
+        };
+        const SDL_GPUTextureTransferInfo destination = {
+            .transfer_buffer = transfer, .offset = size * index, .pixels_per_row = width, .rows_per_layer = height
+        };
+        SDL_DownloadFromGPUTexture(pass, &region, &destination);
+    }
+    SDL_EndGPUCopyPass(pass);
+    bool written = btbh_gpu_hrc_trial_submit_and_wait(device, command) >= 0.0;
+    const void *texels = written ? SDL_MapGPUTransferBuffer(device, transfer, false) : NULL;
+    written = texels != NULL && SDL_SaveFile(path, texels, (size_t)size * 2u);
+    if (texels != NULL) {
+        SDL_UnmapGPUTransferBuffer(device, transfer);
+    }
+    SDL_ReleaseGPUTransferBuffer(device, transfer);
+    return written;
+}
+
+/* The end of an encode with BTBH_GPU_HRC_BENCH or BTBH_GPU_HRC_DUMP: submits the frame so far, waits for it, measures
+   or writes, and goes on in a new command buffer. */
+static bool btbh_gpu_hrc_trial_after(
+    SDL_GPUCommandBuffer **command_slot,
+    BTBHGPUSceneRadianceCascadesRuntime *runtime,
+    const BTBHGPUHRCTrialSwitches *switches,
+    SDL_GPUTexture *history
+) {
+    btbh_gpu_hrc_bench_recording = false;
+    if (switches->bench == 0u && switches->dump == NULL) {
+        return true;
+    }
+    SDL_GPUDevice *device = runtime->trial_device;
+    SDL_GPUCommandBuffer *command = *command_slot;
+    *command_slot = NULL;
+    if (btbh_gpu_hrc_trial_submit_and_wait(device, command) < 0.0) {
+        return false;
+    }
+    if (switches->dump != NULL) {
+        SDL_GPUTexture *const textures[2] = { runtime->hrc_quadrant_textures[0], history };
+        if (!btbh_gpu_hrc_trial_dump(device, textures, runtime->hrc_layout.quadrant_atlas_width,
+                runtime->hrc_layout.quadrant_atlas_height, switches->dump)) {
+            (void)fprintf(stderr, "BTBH_GPU_HRC_DUMP: %s: %s\n", switches->dump, SDL_GetError());
+        }
+    }
+    if (switches->bench != 0u && btbh_gpu_hrc_bench_count > 0u) {
+        /* The first replay wakes the clocks and isn't counted. */
+        (void)btbh_gpu_hrc_bench_replay(device, &btbh_gpu_hrc_bench_dispatches[0], switches->bench);
+        double floor_milliseconds = 1.0e9;
+        for (uint32_t index = 0u; index < 5u; ++index) {
+            floor_milliseconds = SDL_min(floor_milliseconds, btbh_gpu_hrc_bench_replay(device, NULL, 0u));
+        }
+        for (uint32_t index = 0u; index < btbh_gpu_hrc_bench_count; ++index) {
+            const BTBHGPUHRCBenchDispatch *entry = &btbh_gpu_hrc_bench_dispatches[index];
+            const double milliseconds = btbh_gpu_hrc_bench_replay(device, entry, switches->bench);
+            (void)fprintf(stderr, "BTBH_GPU_HRC_BENCH %s: %.5f\n", entry->label,
+                (milliseconds - floor_milliseconds) / (double)switches->bench);
+        }
+        (void)fprintf(stderr, "BTBH_GPU_HRC_BENCH frame end\n");
+    }
+    *command_slot = SDL_AcquireGPUCommandBuffer(device);
+    return *command_slot != NULL;
+}
+
 static bool btbh_gpu_hrc_profiled_dispatch_with_cycle(
     SDL_GPUCommandBuffer *command,
     const char *label,
@@ -3074,6 +3310,8 @@ static bool btbh_gpu_hrc_profiled_dispatch_with_cycle(
         (double)(SDL_GetTicksNS() - started_ticks) / 1000000.0;
     if (encoded) {
         *dispatch_count += 1u;
+        btbh_gpu_hrc_bench_record(label, pipeline, output, samplers, sampler_count,
+            uniforms, uniform_size, dispatch_width, dispatch_height);
     }
     return encoded;
 }
@@ -3293,6 +3531,25 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
     telemetry->reconstruct_dispatch_count = 0u;
     telemetry->compose_draw_count = 0u;
 
+    const BTBHGPUHRCTrialSwitches trial = btbh_gpu_hrc_trial_switches();
+    btbh_gpu_hrc_bench_count = 0u;
+    btbh_gpu_hrc_bench_recording = trial.bench != 0u;
+    int32_t history_offset_pixels[2] = {0, 0};
+    const bool temporal_history_valid = !trial.reference &&
+        btbh_gpu_hrc_temporal_history_offset(
+            runtime,
+            layout,
+            field_origin_x,
+            field_origin_z,
+            field_cell_size,
+            history_offset_pixels
+        );
+    const uint32_t temporal_phase = runtime->hrc_temporal_phase & 1u;
+    /* The fans the finish reads below: rotations temporal_phase and temporal_phase + 2 with a history. */
+    const uint32_t fresh_fans = trial.fresh && temporal_history_valid ? temporal_phase + 1u : 0u;
+    const uint32_t rows_divisor = fresh_fans != 0u ? 2u : 1u;
+    SDL_GPUSampler *atlas_sampler = fresh_fans != 0u ? runtime->hrc_point_sampler : runtime->sampler;
+
     SDL_GPUTextureSamplerBinding trace_samplers[4];
     SDL_zeroa(trace_samplers);
     trace_samplers[0].texture = runtime->source_field_texture;
@@ -3327,6 +3584,7 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
             uniforms.field_dimensions[1] = runtime->source_field_height;
             uniforms.max_step_count = 128u;
             uniforms.source_tops = config->source_tops != 0u ? 1u : 0u;
+            uniforms.fresh_fans = fresh_fans;
             btbh_gpu_hrc_fill_lighting_uniforms(
                 lighting,
                 config->additive != 0u,
@@ -3355,7 +3613,7 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
                     &uniforms,
                     (uint32_t)sizeof(uniforms),
                     level_layout->acceleration_atlas_width,
-                    level_layout->acceleration_atlas_height,
+                    level_layout->acceleration_atlas_height / rows_divisor,
                     &telemetry->cpu_trace_encode_milliseconds,
                     &telemetry->trace_dispatch_count
                 )) {
@@ -3379,10 +3637,12 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
             uniforms.direction_count = level_layout->direction_count;
             uniforms.previous_direction_count = previous->direction_count;
             uniforms.segment_height = layout->base_grid_size;
+            uniforms.fresh_fans = fresh_fans;
+            uniforms.tent_weight = trial.tent_weight;
             SDL_GPUTextureSamplerBinding sampler;
             SDL_zero(sampler);
             sampler.texture = runtime->hrc_acceleration_textures[level - 1u];
-            sampler.sampler = runtime->sampler;
+            sampler.sampler = atlas_sampler;
             (void)SDL_snprintf(
                 label,
                 sizeof(label),
@@ -3400,7 +3660,7 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
                     &uniforms,
                     (uint32_t)sizeof(uniforms),
                     level_layout->acceleration_atlas_width,
-                    level_layout->acceleration_atlas_height,
+                    level_layout->acceleration_atlas_height / rows_divisor,
                     &telemetry->cpu_merge_up_encode_milliseconds,
                     &telemetry->merge_up_dispatch_count
                 )) {
@@ -3435,6 +3695,7 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
         uniforms.next_direction_count = next_layout->direction_count;
         uniforms.segment_height = layout->base_grid_size;
         uniforms.next_radiance_valid = next_radiance_valid ? 1u : 0u;
+        uniforms.fresh_fans = fresh_fans;
         SDL_GPUTextureSamplerBinding samplers[3];
         SDL_zeroa(samplers);
         samplers[0].texture = runtime->hrc_acceleration_textures[index];
@@ -3443,7 +3704,7 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
             next_radiance_valid ? current_radiance : 1u
         ];
         for (uint32_t sampler = 0u; sampler < 3u; ++sampler) {
-            samplers[sampler].sampler = runtime->sampler;
+            samplers[sampler].sampler = atlas_sampler;
         }
         char label[48];
         (void)SDL_snprintf(
@@ -3463,7 +3724,7 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
                 &uniforms,
                 (uint32_t)sizeof(uniforms),
                 layout->radiance_atlas_width,
-                layout->radiance_atlas_height,
+                layout->radiance_atlas_height / rows_divisor,
                 &telemetry->cpu_merge_down_encode_milliseconds,
                 &telemetry->merge_down_dispatch_count
             )) {
@@ -3473,17 +3734,6 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
         next_radiance_valid = true;
     }
 
-    int32_t history_offset_pixels[2] = {0, 0};
-    const bool temporal_history_valid =
-        btbh_gpu_hrc_temporal_history_offset(
-            runtime,
-            layout,
-            field_origin_x,
-            field_origin_z,
-            field_cell_size,
-            history_offset_pixels
-        );
-    const uint32_t temporal_phase = runtime->hrc_temporal_phase & 1u;
     telemetry->temporal_history_valid = temporal_history_valid ? 1u : 0u;
     telemetry->temporal_phase = temporal_history_valid
         ? temporal_phase
@@ -3533,13 +3783,17 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
     for (uint32_t index = 0u; index < 5u; ++index) {
         finish_samplers[index].sampler = runtime->sampler;
     }
+    finish_samplers[0].sampler = atlas_sampler;
     if (!temporal_history_valid) {
         finish_uniforms.refresh_rotation = UINT32_MAX;
+        if (trial.reference) {
+            finish_uniforms.max_step_count = 4096u;
+        }
         SDL_InsertGPUDebugLabel(command, "BTBH HRC Finish Quadrants Full");
         if (!btbh_gpu_hrc_profiled_dispatch(
                 command,
                 "BTBH HRC Finish Quadrants Full",
-                runtime->hrc_finish_pipeline,
+                trial.reference ? runtime->hrc_reference_pipeline : runtime->hrc_finish_pipeline,
                 runtime->hrc_quadrant_textures[0],
                 finish_samplers,
                 5u,
@@ -3861,7 +4115,12 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
         : 0u;
     runtime->hrc_history_valid = true;
     *composed_texture = runtime->composed_texture;
-    return true;
+    return btbh_gpu_hrc_trial_after(
+        command_slot,
+        runtime,
+        &trial,
+        runtime->hrc_quadrant_textures[history_write_index]
+    );
 }
 
 bool btbh_gpu_radiance_cascades_runtime_encode_fallback_debug(

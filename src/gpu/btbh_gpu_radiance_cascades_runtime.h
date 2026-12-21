@@ -26,6 +26,10 @@ typedef struct BTBHGPUSceneRadianceCascadesRuntime {
     SDL_GPUGraphicsPipeline *material_source_pipelines[2];
     SDL_GPUGraphicsPipeline *compose_pipeline;
     SDL_GPUSampler *sampler;
+    /* The HRC trial's (btbh_gpu_hrc_trial_switches): made only with their switch on. */
+    SDL_GPUSampler *hrc_point_sampler;
+    SDL_GPUComputePipeline *hrc_reference_pipeline;
+    SDL_GPUDevice *trial_device;
     SDL_GPUBuffer *emitter_buffer;
     /* RFC 0010: each emitter's top, one float in the records' order (0 with source_tops 0), for production_rc_source.
        The transfer buffer holds the records, then the tops from emitter_capacity records on. */

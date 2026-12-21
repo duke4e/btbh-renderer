@@ -29,6 +29,9 @@ cbuffer HRCTraceUniforms : register(b0, space2)
     float4 secondary_directional_color_lobe;
     float4 sky_top_energy;
     float4 sky_horizon_curve;
+    // production_hrc_fresh_fans.hlsli
+    uint fresh_fans;
+    uint3 padding;
 };
 
 static const float pi = 3.14159265359f;
@@ -37,6 +40,7 @@ static const uint2 directional_source_tile = uint2(8u, 8u);
 static const uint directional_source_count = 64u;
 
 #include "production_hrc_source_transport.hlsli"
+#include "production_hrc_fresh_fans.hlsli"
 
 float2 rotation_vector(uint rotation)
 {
@@ -251,8 +255,9 @@ float4 trace_display_segment(float2 start, float2 end)
 }
 
 [numthreads(8, 8, 1)]
-void main(uint3 dispatch_id : SV_DispatchThreadID)
+void main(uint3 group_texel : SV_DispatchThreadID)
 {
+    const uint2 dispatch_id = hrc_fresh_texel(group_texel.xy, fresh_fans, segment_height);
     if (any(dispatch_id.xy >= output_atlas_resolution))
     {
         return;

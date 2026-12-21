@@ -16,8 +16,12 @@ cbuffer HRCMergeDownUniforms : register(b0, space2)
     uint next_direction_count;
     uint segment_height;
     uint next_radiance_valid;
-    uint3 padding;
+    // production_hrc_fresh_fans.hlsli
+    uint fresh_fans;
+    uint2 padding;
 };
+
+#include "production_hrc_fresh_fans.hlsli"
 
 static const float two_pi = 6.28318530718f;
 
@@ -92,8 +96,9 @@ float3 over_radiance(float4 near_value, float3 far_value)
 }
 
 [numthreads(8, 8, 1)]
-void main(uint3 dispatch_id : SV_DispatchThreadID)
+void main(uint3 group_texel : SV_DispatchThreadID)
 {
+    const uint2 dispatch_id = hrc_fresh_texel(group_texel.xy, fresh_fans, segment_height);
     if (any(dispatch_id.xy >= radiance_atlas_resolution))
     {
         return;

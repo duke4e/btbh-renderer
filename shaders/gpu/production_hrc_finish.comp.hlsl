@@ -284,6 +284,8 @@ float3 over_radiance(float4 near_value, float3 far_value)
     return near_value.rgb + near_value.a * far_value;
 }
 
+// production_hrc_reference.comp takes everything above.
+#ifndef BTBH_HRC_REFERENCE
 [numthreads(8, 8, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID)
 {
@@ -379,3 +381,4 @@ void main(uint3 dispatch_id : SV_DispatchThreadID)
     }
     quadrant_output[atlas_coordinate] = float4(result, opacity);
 }
+#endif
