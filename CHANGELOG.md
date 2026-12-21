@@ -9,8 +9,9 @@ All notable changes to this project are documented here. The format follows
 ## [0.49.0] — 2026-12-21
 
 0.49.0: a faster reconstruction of the radiance cascades' light, as an option (RFC 0040). One of the 214 compiled shader
-files changes; a new call and enum, no struct change. The renderer's check (`check.ps1`, Windows, Vulkan, RTX 3070 Ti):
-@GATE@. Not run on a Mac or a phone (nor was 0.47.0's to 0.48.0's Mac check, which is with the owner).
+files changes; a new call and enum, no struct change. The renderer's check on the candidate `f2ab270e7` (`check.ps1`,
+Windows, Vulkan, RTX 3070 Ti): 104/104, 214 shaders. Not run on a Mac or a phone (nor was 0.47.0's to 0.48.0's Mac
+check, which is with the owner).
 
 - **`btbh_gpu_window_scene_set_radiance_cascades_reconstruction`** (`BTBH_GPU_SCENE_HAS_RC_RECONSTRUCTION`). FAST
   composes HIGH's light without the edge-aware filter, which only blurred it, and filters four texels at LOW instead of
