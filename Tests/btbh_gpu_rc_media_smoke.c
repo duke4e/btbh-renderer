@@ -8,12 +8,17 @@
  *   Then media: clear ones (extinction 0) draw the field byte for byte as none; a band of smoke across the pillars'
  *   scene leaves exp(-extinction x its depth) of the light behind it, to 4 %, nothing changed in front of it; one below
  *   the ground's height is passed over; one of another size than the field is left out; the refusals keep what was set.
+ *   Then the fast reconstruction (RFC 0040): HIGH without the filter's dispatch, LOW with it, both pictures close to the
+ *   smooth ones; and smooth again, byte for byte.
  * btbh_gpu_rc_media_smoke old <shader directory> <directory>
  *   The same frames with an earlier release's shaders (0.10.0 or later), written there; then a render with media set is
  *   refused, naming the trace shader.
- * btbh_gpu_rc_media_smoke bench <repeats>
- *   Each pass's GPU time (BTBH_DEBUG_RC_BENCH) in the city at 1920 x 1080: all four fans, two, and two with media, ten
- *   rounds.
+ * btbh_gpu_rc_media_smoke sizes <shader directory> <directory>
+ *   One frame with a history of the city at sizes from 1920 x 1080 to 9 x 9, both tiers, additive and not, smooth
+ *   and fast, with a set of shaders, written raw there: to compare two sets pixel for pixel.
+ * btbh_gpu_rc_media_smoke bench <repeats> [<shader directory>]
+ *   Each pass's GPU time (BTBH_DEBUG_RC_BENCH) in the city at 1920 x 1080: all four fans, two, two with media, and two
+ *   with the fast reconstruction, ten rounds.
  *
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
 #undef NDEBUG
@@ -791,13 +796,106 @@ static void check_old_shaders(SmokeWindow *smoke, const char *shader_directory) 
 
 /* ----------------------------------------------------------------------------------------- cost */
 
-static void measure(SmokeWindow *smoke, const char *repeats) {
-    static const char *const modes[3] = { "all", "two", "media" };
+static void set_fast(SmokeWindow *smoke, bool fast) {
+    assert(btbh_gpu_window_scene_set_radiance_cascades_reconstruction(smoke->window,
+        fast ? BTBH_GPU_SCENE_RC_RECONSTRUCTION_FAST : BTBH_GPU_SCENE_RC_RECONSTRUCTION_SMOOTH, NULL) == BTBH_GPU_OK);
+}
+
+/* The mean difference of two pictures, in 8-bit levels a channel. */
+static double mean_difference(const SmokeWindow *smoke, const uint8_t *a, const uint8_t *b) {
+    const size_t count = (size_t)smoke->width * smoke->height * 4u;
+    double sum = 0.0;
+    for (size_t index = 0u; index < count; ++index) {
+        sum += abs((int)a[index] - (int)b[index]);
+    }
+    return sum / (double)count;
+}
+
+static void check_reconstruction(SmokeWindow *smoke) {
+    for (uint32_t index = 0u; index < 4u; ++index) {
+        const Options options = {
+            .name = "reconstruction",
+            .place = PLACE_CITY,
+            .tier = (index & 1u) != 0u ? BTBH_GPU_SCENE_RC_HIGH : BTBH_GPU_SCENE_RC_LOW,
+            .source_tops = 1u,
+            .additive = (index & 2u) == 0u,
+        };
+        const bool high = options.tier == BTBH_GPU_SCENE_RC_HIGH;
+        uint8_t *images[3];
+        for (uint32_t pass = 0u; pass < 3u; ++pass) {
+            set_fast(smoke, pass == 1u);
+            render(smoke, &options, 0u);
+            const BTBHGPUSceneReport report = render_expecting(smoke, &options, 1u, BTBH_GPU_OK);
+            assert(report.radiance_cascades.pass_telemetry.reconstruct_dispatch_count == (pass == 1u && high ? 0u : 1u));
+            assert(report.radiance_cascades.internal_width == (high ? smoke->width : smoke->width / 4u));
+            images[pass] = read_texture(smoke->window, smoke->target);
+        }
+        const double fast = mean_difference(smoke, images[0], images[1]);
+        const double again = mean_difference(smoke, images[0], images[2]);
+        printf("reconstruction %-4s %-8s fast against smooth: %.3f levels; smooth again: %.3f\n", high ? "high" : "low",
+            options.additive ? "additive" : "on", fast, again);
+        assert(fast > 0.0 && fast < 2.0);
+        assert(again == 0.0);
+        for (uint32_t pass = 0u; pass < 3u; ++pass) {
+            free(images[pass]);
+        }
+    }
+    BTBHGPUSceneReport report;
+    assert(btbh_gpu_window_scene_set_radiance_cascades_reconstruction(smoke->window,
+        (BTBHGPUSceneRadianceCascadesReconstruction)2, &report) == BTBH_GPU_INVALID_ARGUMENT);
+    assert(btbh_gpu_window_scene_set_radiance_cascades_reconstruction(NULL,
+        BTBH_GPU_SCENE_RC_RECONSTRUCTION_FAST, &report) == BTBH_GPU_INVALID_ARGUMENT);
+}
+
+static void write_sizes(SmokeWindow *smoke, const char *directory) {
+    static const uint32_t sizes[6][2] = {
+        { 1920u, 1080u }, { 1280u, 800u }, { 641u, 359u }, { 250u, 133u }, { 40u, 23u }, { 9u, 9u }
+    };
+    BTBHGPUTexture *kept = smoke->target;
+    const uint32_t kept_size[2] = { smoke->width, smoke->height };
+    for (uint32_t index = 0u; index < 6u * 8u; ++index) {
+        smoke->width = sizes[index / 8u][0];
+        smoke->height = sizes[index / 8u][1];
+        BTBHGPUTextureReport texture_report;
+        smoke->target = btbh_gpu_window_render_target_create(smoke->window, smoke->width, smoke->height,
+            BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
+        assert(smoke->target != NULL);
+        const Options options = {
+            .name = "size",
+            .place = PLACE_CITY,
+            .tier = (index & 1u) != 0u ? BTBH_GPU_SCENE_RC_HIGH : BTBH_GPU_SCENE_RC_LOW,
+            .source_tops = 1u,
+            .additive = (index & 2u) == 0u,
+        };
+        set_fast(smoke, (index & 4u) != 0u);
+        render(smoke, &options, 0u);
+        render(smoke, &options, 1u);
+        uint8_t *image = read_texture(smoke->window, smoke->target);
+        char path[1200];
+        (void)snprintf(path, sizeof(path), "%s/%ux%u-%s-%s%s.rgba", directory, smoke->width, smoke->height,
+            (index & 1u) != 0u ? "high" : "low", options.additive ? "additive" : "on",
+            (index & 4u) != 0u ? "-fast" : "");
+        assert(SDL_SaveFile(path, image, (size_t)smoke->width * smoke->height * 4u));
+        free(image);
+        btbh_gpu_texture_destroy(smoke->target);
+    }
+    set_fast(smoke, false);
+    smoke->target = kept;
+    smoke->width = kept_size[0];
+    smoke->height = kept_size[1];
+}
+
+/* With a shader directory: two fans, smooth and fast, two rounds, to run sets of shaders in turn. */
+static void measure(SmokeWindow *smoke, const char *repeats, bool set) {
+    static const char *const modes[4] = { "all", "two", "media", "fast" };
     /* Four clouds six units wide, everywhere else clear: every step reads the medium. */
     static float smoke_samples[FIELD_MAX * FIELD_MAX * 2u];
-    for (uint32_t round = 0u; round < 10u; ++round) {
-        for (uint32_t index = 0u; index < 6u; ++index) {
-            const uint32_t mode = (index / 2u + round) % 3u;
+    for (uint32_t round = 0u; round < (set ? 2u : 10u); ++round) {
+        for (uint32_t index = 0u; index < 8u; ++index) {
+            const uint32_t mode = (index / 2u + round) % 4u;
+            if (set && mode != 1u && mode != 3u) {
+                continue;
+            }
             const Options options = {
                 .name = "city",
                 .place = PLACE_CITY,
@@ -818,6 +916,7 @@ static void measure(SmokeWindow *smoke, const char *repeats) {
             };
             assert(btbh_gpu_window_scene_set_radiance_cascades_media(smoke->window, mode == 2u ? &media : NULL, NULL) ==
                 BTBH_GPU_OK);
+            set_fast(smoke, mode == 3u);
             render(smoke, &options, 0u);
             render(smoke, &options, 1u);
             /* Both phases of the history. */
@@ -837,11 +936,13 @@ int main(int argc, char **argv) {
     const char *argument = argc > 2 ? argv[2] : NULL;
     const bool bench = strcmp(mode, "bench") == 0;
     const bool old = strcmp(mode, "old") == 0;
-    if ((bench && argument == NULL) || (old && argc < 4)) {
+    const bool sizes = strcmp(mode, "sizes") == 0;
+    if ((bench && argument == NULL) || ((old || sizes) && argc < 4)) {
         fprintf(stderr, "%s needs its arguments\n", mode);
         return 2;
     }
-    if (!load_shader_paths(&shader_paths, old ? argument : BTBH_GPU_SMOKE_SHADER_DIR)) {
+    if (!load_shader_paths(&shader_paths, old || sizes ? argument :
+            bench && argc > 3 ? argv[3] : BTBH_GPU_SMOKE_SHADER_DIR)) {
         return SMOKE_SKIP;
     }
     (void)SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
@@ -875,13 +976,16 @@ int main(int argc, char **argv) {
         BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
     assert(smoke.target != NULL);
     if (bench) {
-        measure(&smoke, argument);
+        measure(&smoke, argument, argc > 3);
+    } else if (sizes) {
+        write_sizes(&smoke, argv[3]);
     } else if (old) {
         check_bytes(&smoke, argv[3], false);
         check_old_shaders(&smoke, argument);
     } else {
         check_bytes(&smoke, argument, true);
         check_media(&smoke);
+        check_reconstruction(&smoke);
     }
     btbh_gpu_texture_destroy(smoke.target);
     btbh_gpu_custom_mesh_destroy(smoke.cube);

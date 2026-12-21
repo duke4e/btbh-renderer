@@ -619,6 +619,9 @@ typedef struct BTBHGPUHRCReconstructUniforms {
     float normal_power;
     float visibility_sigma;
     float spatial_sigma;
+    /* RFC 0040. */
+    uint32_t four_taps;
+    uint32_t padding[3];
 } BTBHGPUHRCReconstructUniforms;
 
 typedef struct BTBHGPUSceneRadianceEmitterGPU {
@@ -669,7 +672,7 @@ _Static_assert(sizeof(BTBHGPUHRCBlurUniforms) == 16u,
     "HRC blur uniform block must match shader layout");
 _Static_assert(sizeof(BTBHGPUHRCResolveUniforms) == 336u,
     "HRC resolve uniform block must match shader layout");
-_Static_assert(sizeof(BTBHGPUHRCReconstructUniforms) == 96u,
+_Static_assert(sizeof(BTBHGPUHRCReconstructUniforms) == 112u,
     "HRC reconstruct uniform block must match shader layout");
 
 /* The cascades' debug switches (RFC 0039), read with SDL_getenv once an encode; none is for play.
@@ -2159,7 +2162,7 @@ static bool btbh_gpu_radiance_cascades_ensure_textures(
         runtime->hrc_quadrant_textures[0] != NULL &&
         runtime->hrc_quadrant_textures[1] != NULL &&
         runtime->hrc_quadrant_textures[2] != NULL &&
-        runtime->hrc_reconstructed_texture != NULL;
+        (runtime->hrc_reconstructed_texture != NULL) != runtime->resolve_per_pixel;
     for (uint32_t index = 0u;
          backend_resources_ready && index < hrc_layout->level_count;
          ++index) {
@@ -2295,14 +2298,16 @@ static bool btbh_gpu_radiance_cascades_ensure_textures(
             internal_width,
             internal_height
         );
-    runtime->hrc_reconstructed_texture =
-        btbh_gpu_radiance_cascades_create_texture(
-            device,
-            SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
-            compute_usage,
-            render_width,
-            render_height
-        );
+    if (!runtime->resolve_per_pixel) {
+        runtime->hrc_reconstructed_texture =
+            btbh_gpu_radiance_cascades_create_texture(
+                device,
+                SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
+                compute_usage,
+                render_width,
+                render_height
+            );
+    }
     runtime->composed_texture =
         btbh_gpu_radiance_cascades_create_texture(
             device,
@@ -2318,7 +2323,7 @@ static bool btbh_gpu_radiance_cascades_ensure_textures(
         runtime->direct_light_texture == NULL ||
         runtime->fallback_cube_texture == NULL ||
         runtime->indirect_texture == NULL ||
-        runtime->hrc_reconstructed_texture == NULL ||
+        (runtime->hrc_reconstructed_texture == NULL && !runtime->resolve_per_pixel) ||
         runtime->composed_texture == NULL) {
         btbh_gpu_radiance_cascades_message(
             message,
@@ -2532,6 +2537,13 @@ bool btbh_gpu_radiance_cascades_runtime_prepare(
         &internal_width,
         &internal_height
     );
+    /* RFC 0040: HIGH's resolve is a texel a pixel but for the rounding; FAST takes it at the render size exactly and
+       composes it as it is. */
+    runtime->resolve_per_pixel = runtime->fast_reconstruction && tier == BTBH_GPU_SCENE_RC_HIGH;
+    if (runtime->resolve_per_pixel) {
+        internal_width = render_width;
+        internal_height = render_height;
+    }
     const uint32_t source_field_width =
         config->occlusion_cascade_count > 0u
             ? config->occlusion_cascades[0].width
@@ -3551,7 +3563,7 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
         runtime->hrc_blur_pipeline == NULL ||
         runtime->hrc_resolve_pipeline == NULL ||
         runtime->hrc_reconstruct_pipeline == NULL ||
-        runtime->hrc_reconstructed_texture == NULL) {
+        (runtime->hrc_reconstructed_texture == NULL && !runtime->resolve_per_pixel)) {
         return false;
     }
     BTBHGPUSceneRadianceCascadesPassTelemetry *telemetry =
@@ -4073,6 +4085,7 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
     reconstruct_uniforms.normal_power = 16.0f;
     reconstruct_uniforms.visibility_sigma = 10.0f;
     reconstruct_uniforms.spatial_sigma = 0.85f;
+    reconstruct_uniforms.four_taps = runtime->fast_reconstruction ? 1u : 0u;
     SDL_GPUTextureSamplerBinding upscale_samplers[3];
     SDL_zeroa(upscale_samplers);
     upscale_samplers[0].texture = runtime->indirect_texture;
@@ -4081,8 +4094,11 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
     for (uint32_t index = 0u; index < 3u; ++index) {
         upscale_samplers[index].sampler = runtime->sampler;
     }
-    SDL_InsertGPUDebugLabel(command, "BTBH HRC Edge-aware Reconstruction");
-    if (!btbh_gpu_hrc_profiled_dispatch(
+    if (!runtime->resolve_per_pixel) {
+        SDL_InsertGPUDebugLabel(command, "BTBH HRC Edge-aware Reconstruction");
+    }
+    if (!runtime->resolve_per_pixel &&
+        !btbh_gpu_hrc_profiled_dispatch(
             command,
             "BTBH HRC Edge-aware Reconstruction",
             runtime->hrc_reconstruct_pipeline,
@@ -4132,7 +4148,9 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
     SDL_GPUTextureSamplerBinding compose_samplers[8];
     SDL_zeroa(compose_samplers);
     compose_samplers[0].texture = scene_texture;
-    compose_samplers[1].texture = runtime->hrc_reconstructed_texture;
+    compose_samplers[1].texture = runtime->resolve_per_pixel
+        ? runtime->indirect_texture
+        : runtime->hrc_reconstructed_texture;
     for (uint32_t index = 2u; index < 6u; ++index) {
         compose_samplers[index].texture = filtered_quadrant_texture;
     }

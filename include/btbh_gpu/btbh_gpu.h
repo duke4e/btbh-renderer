@@ -10,7 +10,7 @@ extern "C" {
 
 /* The version of this API (semver, COORDINATION.md); release tags are v<major>.<minor>.<patch>. */
 #define BTBH_GPU_VERSION_MAJOR 0
-#define BTBH_GPU_VERSION_MINOR 48
+#define BTBH_GPU_VERSION_MINOR 49
 #define BTBH_GPU_VERSION_PATCH 0
 
 #define BTBH_GPU_DRIVER_NAME_CAPACITY 32u
@@ -6255,6 +6255,30 @@ BTBHGPUResult btbh_gpu_window_scene_set_radiance_cascades_media(
 );
 /* Defined when the media call and its struct exist (since 0.48.0). */
 #define BTBH_GPU_SCENE_HAS_RC_MEDIA 1
+
+/* RFC 0040 (since 0.49.0): how the radiance cascades' light gets from their resolve to the frame's pixels.
+   - SMOOTH (0, the default): as before, an edge-aware filter over 3 x 3 texels of the resolve at every pixel.
+   - FAST: HIGH, whose resolve is a texel a pixel already, is composed without the filter: sharper light, and no
+     texture of the render size for it (8 bytes a pixel). LOW, resolved at a quarter of the size, filters the four
+     texels round the pixel. Both come closer to a resolve at every pixel than SMOOTH, for less: the cascades' measured
+     passes at 1920 x 1080 cost 193 microseconds instead of 438 at HIGH and 247 instead of 342 at LOW (RTX 3070 Ti).
+   Shaders from before 0.49.0 draw LOW as SMOOTH does. */
+typedef enum BTBHGPUSceneRadianceCascadesReconstruction {
+    BTBH_GPU_SCENE_RC_RECONSTRUCTION_SMOOTH = 0,
+    BTBH_GPU_SCENE_RC_RECONSTRUCTION_FAST = 1
+} BTBHGPUSceneRadianceCascadesReconstruction;
+
+/* Sets it for the window's following presents, renders to targets and prewarms, until the next call. A change at HIGH
+   makes the cascades' textures anew at the next present and starts their history over, so set it once, before the
+   prewarm. BTBH_GPU_INVALID_ARGUMENT, keeping what it had: a NULL window or another value. report may be NULL. Call it
+   on the thread that presents, between presents. */
+BTBHGPUResult btbh_gpu_window_scene_set_radiance_cascades_reconstruction(
+    BTBHGPUWindow *window,
+    BTBHGPUSceneRadianceCascadesReconstruction reconstruction,
+    BTBHGPUSceneReport *report
+);
+/* Defined when the reconstruction call and its enum exist (since 0.49.0). */
+#define BTBH_GPU_SCENE_HAS_RC_RECONSTRUCTION 1
 
 /* Defined when btbh_gpu_window_scene_set_cel_look, btbh_gpu_scene_cel_look_defaults, BTBHGPUSceneCelLook, the
    BTBH_GPU_SCENE_CEL_* bits, BTBH_GPU_SCENE_BATCH_NO_CEL and BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS exist (RFC 0036

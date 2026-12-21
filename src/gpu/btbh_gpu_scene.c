@@ -16226,6 +16226,7 @@ static bool btbh_gpu_scene_prepare_frame(
     runtime->radiance_cascades.media_width = window->rc_media_width;
     runtime->radiance_cascades.media_height = window->rc_media_height;
     runtime->radiance_cascades.media_revision = window->rc_media_revision;
+    runtime->radiance_cascades.fast_reconstruction = window->rc_fast_reconstruction;
     const bool radiance_cascades_ready =
         !radiance_cascades_held &&
         btbh_gpu_radiance_cascades_runtime_prepare(
@@ -28400,6 +28401,28 @@ BTBHGPUResult btbh_gpu_window_scene_set_radiance_cascades_media(
         window->rc_media_width = media != NULL ? media->width : 0u;
         window->rc_media_height = media != NULL ? media->height : 0u;
         window->rc_media_revision += 1u;
+    }
+    if (report != NULL) {
+        report->result = result;
+        (void)snprintf(report->message, sizeof(report->message), "%s", problem != NULL ? problem : "");
+    }
+    return result;
+}
+
+BTBHGPUResult btbh_gpu_window_scene_set_radiance_cascades_reconstruction(
+    BTBHGPUWindow *window,
+    BTBHGPUSceneRadianceCascadesReconstruction reconstruction,
+    BTBHGPUSceneReport *report
+) {
+    const char *problem = window == NULL
+        ? "Radiance cascades reconstruction: the window is NULL"
+        : (reconstruction != BTBH_GPU_SCENE_RC_RECONSTRUCTION_SMOOTH &&
+           reconstruction != BTBH_GPU_SCENE_RC_RECONSTRUCTION_FAST)
+            ? "Radiance cascades reconstruction: an unknown value"
+            : NULL;
+    const BTBHGPUResult result = problem != NULL ? BTBH_GPU_INVALID_ARGUMENT : BTBH_GPU_OK;
+    if (problem == NULL) {
+        window->rc_fast_reconstruction = reconstruction == BTBH_GPU_SCENE_RC_RECONSTRUCTION_FAST;
     }
     if (report != NULL) {
         report->result = result;

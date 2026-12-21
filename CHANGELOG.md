@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.49.0] — 2026-12-21
+
+0.49.0: a faster reconstruction of the radiance cascades' light, as an option (RFC 0040). One of the 214 compiled shader
+files changes; a new call and enum, no struct change. The renderer's check (`check.ps1`, Windows, Vulkan, RTX 3070 Ti):
+@GATE@. Not run on a Mac or a phone (nor was 0.47.0's to 0.48.0's Mac check, which is with the owner).
+
+- **`btbh_gpu_window_scene_set_radiance_cascades_reconstruction`** (`BTBH_GPU_SCENE_HAS_RC_RECONSTRUCTION`). FAST
+  composes HIGH's light without the edge-aware filter, which only blurred it, and filters four texels at LOW instead of
+  nine. The cascades' measured passes at 1920 x 1080 cost 193 microseconds instead of 438 at HIGH and 247 instead of 342
+  at LOW (RTX 3070 Ti). Both come closer to a resolve at every pixel than before.
+- SMOOTH, the default, draws 0.48.0's frames to the byte: 24 of 24 pictures from 1920 x 1080 to 9 x 9.
+- `btbh_gpu_rc_media_smoke` checks both, and has a `sizes` mode to compare two sets of shaders.
+
 ## [0.48.0] — 2026-12-21
 
 0.48.0: cheaper radiance cascades at HIGH and partly opaque media in their field (RFC 0039), for v2's glow lighting.

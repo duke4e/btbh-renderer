@@ -733,6 +733,14 @@ is copied and stays until the next call; NULL clears it. Set it before the prewa
 smoke's own look is still the host's: lit particles take the cascades' light already. Ship the new shader set: a Metal
 library older than the code isn't detected. CHIMERA, Tyrian3D and v1 need only a rebuild and draw 0.47.2's frames.
 
+In 0.49.0 (`v0.49.0`, 2026-12-21; one compiled shader file changes, one new call and enum, no struct change): a faster
+reconstruction of the radiance cascades' light (RFC 0040, `BTBH_GPU_SCENE_HAS_RC_RECONSTRUCTION`). The cascades' measured
+passes at 1920 x 1080 cost 193 microseconds instead of 438 at HIGH and 247 instead of 342 at LOW (RTX 3070 Ti). For v2
+and Tyrian3D, once, before the prewarm:
+`btbh_gpu_window_scene_set_radiance_cascades_reconstruction(window, BTBH_GPU_SCENE_RC_RECONSTRUCTION_FAST, &report)`.
+The light gets a little sharper, so compare your own scenes. Without the call every frame is 0.48.0's to the byte, and
+CHIMERA and v1 need only a rebuild. Ship the new shader set: beside older shaders LOW keeps the old filter.
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025 phase 2, draft),

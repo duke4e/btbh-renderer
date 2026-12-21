@@ -87,7 +87,10 @@ typedef struct BTBHGPUSceneRadianceCascadesRuntime {
     ];
     uint32_t occlusion_upload_pending_mask;
     SDL_GPUTexture *indirect_texture;
-    SDL_GPUTexture *hrc_reconstructed_texture;
+    SDL_GPUTexture *hrc_reconstructed_texture; /* NULL while resolve_per_pixel */
+    /* RFC 0040: the window's choice, set before a prepare; and with it at HIGH, the resolve composed as it is. */
+    bool fast_reconstruction;
+    bool resolve_per_pixel;
     SDL_GPUTexture *composed_texture;
     uint32_t internal_width;
     uint32_t internal_height;
