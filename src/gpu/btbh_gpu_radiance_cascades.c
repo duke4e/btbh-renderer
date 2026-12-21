@@ -514,7 +514,8 @@ typedef struct BTBHGPUHRCTraceUniforms {
     float sky_horizon_curve[4];
     /* The HRC trial (production_hrc_fresh_fans.hlsli). */
     uint32_t fresh_fans;
-    uint32_t padding[3];
+    uint32_t media_enabled;
+    uint32_t padding[2];
 } BTBHGPUHRCTraceUniforms;
 
 typedef struct BTBHGPUHRCMergeUpUniforms {
@@ -576,7 +577,9 @@ typedef struct BTBHGPUHRCFinishUniforms {
     float sky_horizon_curve[4];
     /* RFC 0010: BTBHGPUSceneRadianceCascades.source_tops. Earlier finish shaders read the block's first 176 bytes. */
     uint32_t source_tops;
-    uint32_t padding[3];
+    /* The HRC trial. */
+    uint32_t media_enabled;
+    uint32_t padding[2];
 } BTBHGPUHRCFinishUniforms;
 
 typedef struct BTBHGPUHRCBlurUniforms {
@@ -679,7 +682,7 @@ _Static_assert(sizeof(BTBHGPUHRCReconstructUniforms) == 96u,
    Measuring tools:
    - BTBH_GPU_HRC_REFERENCE=1: brute force in the finish's place (production_hrc_reference.comp), no history.
    - BTBH_GPU_HRC_BENCH=N: after the frame's cascades, replays each of their dispatches N times in a command buffer of
-     its own, waits for it, and prints the milliseconds of one (less an empty command buffer's) on stderr.
+     its own, waits for it, and prints the milliseconds of one on stderr (the submit's own cost is shared by the N).
    - BTBH_GPU_HRC_DUMP=<file>: writes the finish's quadrants and the history the frame wrote (RGBA16F, both atlases). */
 typedef struct BTBHGPUHRCTrialSwitches {
     bool fresh;
@@ -1679,6 +1682,10 @@ void btbh_gpu_radiance_cascades_runtime_release(
         SDL_ReleaseGPUSampler(device, runtime->sampler);
         runtime->sampler = NULL;
     }
+    SDL_ReleaseGPUTexture(device, runtime->media_texture);
+    runtime->media_texture = NULL;
+    SDL_ReleaseGPUTransferBuffer(device, runtime->media_transfer_buffer);
+    runtime->media_transfer_buffer = NULL;
     SDL_ReleaseGPUSampler(device, runtime->hrc_point_sampler);
     runtime->hrc_point_sampler = NULL;
     if (runtime->hrc_reference_pipeline != NULL) {
@@ -2088,9 +2095,10 @@ static bool btbh_gpu_radiance_cascades_ensure_pipelines(
         "production_hrc_resolve.comp",
         "production_hrc_reconstruct.comp"
     };
-    /* RFC 0010: the trace's fourth and the finish's fifth texture are the sources' tops. */
+    /* RFC 0010: the trace's fourth and the finish's fifth texture are the sources' tops; the HRC trial's media follow
+       them. */
     static const uint32_t hrc_sampler_counts[] = {
-        4u, 1u, 3u, 3u, 5u, 1u, 8u, 3u
+        5u, 1u, 3u, 3u, 6u, 1u, 8u, 3u
     };
     for (uint32_t index = 0u;
          index < (uint32_t)(sizeof(hrc_pipelines) / sizeof(hrc_pipelines[0]));
@@ -2135,7 +2143,7 @@ static bool btbh_gpu_radiance_cascades_ensure_pipelines(
         (void)snprintf(filename, sizeof(filename), "production_hrc_reference.comp.%s", extension);
         if (btbh_gpu_radiance_cascades_sibling_path(post_fragment_shader_path, filename, path)) {
             runtime->hrc_reference_pipeline = btbh_gpu_radiance_cascades_create_compute_pipeline(
-                device, path, shader_format, 5u, &shader_loaded, message, message_capacity);
+                device, path, shader_format, 6u, &shader_loaded, message, message_capacity);
         }
         if (runtime->hrc_reference_pipeline == NULL) {
             *failure_reason = BTBH_GPU_SCENE_RC_FALLBACK_SHADER_UNAVAILABLE;
@@ -3256,15 +3264,11 @@ static bool btbh_gpu_hrc_trial_after(
     if (switches->bench != 0u && btbh_gpu_hrc_bench_count > 0u) {
         /* The first replay wakes the clocks and isn't counted. */
         (void)btbh_gpu_hrc_bench_replay(device, &btbh_gpu_hrc_bench_dispatches[0], switches->bench);
-        double floor_milliseconds = 1.0e9;
-        for (uint32_t index = 0u; index < 5u; ++index) {
-            floor_milliseconds = SDL_min(floor_milliseconds, btbh_gpu_hrc_bench_replay(device, NULL, 0u));
-        }
         for (uint32_t index = 0u; index < btbh_gpu_hrc_bench_count; ++index) {
             const BTBHGPUHRCBenchDispatch *entry = &btbh_gpu_hrc_bench_dispatches[index];
             const double milliseconds = btbh_gpu_hrc_bench_replay(device, entry, switches->bench);
             (void)fprintf(stderr, "BTBH_GPU_HRC_BENCH %s: %.5f\n", entry->label,
-                (milliseconds - floor_milliseconds) / (double)switches->bench);
+                milliseconds / (double)switches->bench);
         }
         (void)fprintf(stderr, "BTBH_GPU_HRC_BENCH frame end\n");
     }
@@ -3463,6 +3467,60 @@ static bool btbh_gpu_hrc_temporal_history_offset(
     return true;
 }
 
+/* The HRC trial's media for this encode: uploaded when they changed. `*enabled` false without any, or when their size
+   isn't the field's. False when the GPU failed. */
+static bool btbh_gpu_hrc_media_encode(
+    SDL_GPUCommandBuffer *command,
+    BTBHGPUSceneRadianceCascadesRuntime *runtime,
+    bool *enabled
+) {
+    const uint32_t width = runtime->media_width;
+    const uint32_t height = runtime->media_height;
+    *enabled = runtime->media_samples != NULL && width == runtime->occlusion_widths[0] &&
+        height == runtime->occlusion_heights[0];
+    if (!*enabled) {
+        return true;
+    }
+    SDL_GPUDevice *device = runtime->trial_device;
+    const uint32_t size = width * height * 2u * (uint32_t)sizeof(float);
+    if (runtime->media_texture == NULL || runtime->media_texture_width != width ||
+        runtime->media_texture_height != height) {
+        SDL_ReleaseGPUTexture(device, runtime->media_texture);
+        SDL_ReleaseGPUTransferBuffer(device, runtime->media_transfer_buffer);
+        const SDL_GPUTransferBufferCreateInfo info = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = size };
+        runtime->media_transfer_buffer = SDL_CreateGPUTransferBuffer(device, &info);
+        runtime->media_texture = btbh_gpu_radiance_cascades_create_texture(
+            device, SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT, SDL_GPU_TEXTUREUSAGE_SAMPLER, width, height);
+        runtime->media_texture_width = width;
+        runtime->media_texture_height = height;
+        runtime->media_uploaded_revision = 0u;
+        if (runtime->media_texture == NULL || runtime->media_transfer_buffer == NULL) {
+            return false;
+        }
+    }
+    if (runtime->media_uploaded_revision == runtime->media_revision) {
+        return true;
+    }
+    void *mapped = SDL_MapGPUTransferBuffer(device, runtime->media_transfer_buffer, true);
+    if (mapped == NULL) {
+        return false;
+    }
+    (void)memcpy(mapped, runtime->media_samples, size);
+    SDL_UnmapGPUTransferBuffer(device, runtime->media_transfer_buffer);
+    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(command);
+    if (copy == NULL) {
+        return false;
+    }
+    const SDL_GPUTextureTransferInfo source = {
+        .transfer_buffer = runtime->media_transfer_buffer, .pixels_per_row = width, .rows_per_layer = height
+    };
+    const SDL_GPUTextureRegion destination = { .texture = runtime->media_texture, .w = width, .h = height, .d = 1u };
+    SDL_UploadToGPUTexture(copy, &source, &destination, true);
+    SDL_EndGPUCopyPass(copy);
+    runtime->media_uploaded_revision = runtime->media_revision;
+    return true;
+}
+
 static bool btbh_gpu_radiance_cascades_encode_hrc(
     SDL_GPUCommandBuffer **command_slot,
     BTBHGPUSceneRadianceCascadesRuntime *runtime,
@@ -3550,13 +3608,20 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
     const uint32_t rows_divisor = fresh_fans != 0u ? 2u : 1u;
     SDL_GPUSampler *atlas_sampler = fresh_fans != 0u ? runtime->hrc_point_sampler : runtime->sampler;
 
-    SDL_GPUTextureSamplerBinding trace_samplers[4];
+    bool media_enabled = false;
+    if (!btbh_gpu_hrc_media_encode(command, runtime, &media_enabled)) {
+        return false;
+    }
+    /* Never read without media: a texture that is there. */
+    SDL_GPUTexture *media_texture = media_enabled ? runtime->media_texture : runtime->occlusion_textures[0];
+    SDL_GPUTextureSamplerBinding trace_samplers[5];
     SDL_zeroa(trace_samplers);
     trace_samplers[0].texture = runtime->source_field_texture;
     trace_samplers[1].texture = runtime->occlusion_textures[0];
     trace_samplers[2].texture = runtime->directional_source_texture;
     trace_samplers[3].texture = runtime->source_top_texture;
-    for (uint32_t index = 0u; index < 4u; ++index) {
+    trace_samplers[4].texture = media_texture;
+    for (uint32_t index = 0u; index < 5u; ++index) {
         trace_samplers[index].sampler = runtime->sampler;
     }
     for (uint32_t level = 0u; level < layout->level_count; ++level) {
@@ -3585,6 +3650,7 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
             uniforms.max_step_count = 128u;
             uniforms.source_tops = config->source_tops != 0u ? 1u : 0u;
             uniforms.fresh_fans = fresh_fans;
+            uniforms.media_enabled = media_enabled ? 1u : 0u;
             btbh_gpu_hrc_fill_lighting_uniforms(
                 lighting,
                 config->additive != 0u,
@@ -3609,7 +3675,7 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
                     runtime->hrc_trace_pipeline,
                     runtime->hrc_acceleration_textures[level],
                     trace_samplers,
-                    4u,
+                    5u,
                     &uniforms,
                     (uint32_t)sizeof(uniforms),
                     level_layout->acceleration_atlas_width,
@@ -3772,7 +3838,8 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
         finish_uniforms.sky_top_energy,
         finish_uniforms.sky_horizon_curve
     );
-    SDL_GPUTextureSamplerBinding finish_samplers[5];
+    finish_uniforms.media_enabled = media_enabled ? 1u : 0u;
+    SDL_GPUTextureSamplerBinding finish_samplers[6];
     SDL_zeroa(finish_samplers);
     finish_samplers[0].texture =
         runtime->hrc_radiance_textures[current_radiance];
@@ -3780,7 +3847,8 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
     finish_samplers[2].texture = runtime->occlusion_textures[0];
     finish_samplers[3].texture = runtime->directional_source_texture;
     finish_samplers[4].texture = runtime->source_top_texture;
-    for (uint32_t index = 0u; index < 5u; ++index) {
+    finish_samplers[5].texture = media_texture;
+    for (uint32_t index = 0u; index < 6u; ++index) {
         finish_samplers[index].sampler = runtime->sampler;
     }
     finish_samplers[0].sampler = atlas_sampler;
@@ -3796,7 +3864,7 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
                 trial.reference ? runtime->hrc_reference_pipeline : runtime->hrc_finish_pipeline,
                 runtime->hrc_quadrant_textures[0],
                 finish_samplers,
-                5u,
+                6u,
                 &finish_uniforms,
                 (uint32_t)sizeof(finish_uniforms),
                 layout->quadrant_atlas_width,
@@ -3824,7 +3892,7 @@ static bool btbh_gpu_radiance_cascades_encode_hrc(
                     runtime->hrc_finish_pipeline,
                     runtime->hrc_quadrant_textures[0],
                     finish_samplers,
-                    5u,
+                    6u,
                     &finish_uniforms,
                     (uint32_t)sizeof(finish_uniforms),
                     layout->quadrant_atlas_width,

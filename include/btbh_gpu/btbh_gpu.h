@@ -6229,6 +6229,29 @@ typedef struct BTBHGPUSceneEffectVolumeStats {
 
 void btbh_gpu_window_scene_effect_volume_stats(const BTBHGPUWindow *window, BTBHGPUSceneEffectVolumeStats *stats);
 
+/* EXPERIMENTAL (the HRC trial; in no release): partly opaque media in the radiance cascades' field, such as dust,
+   smoke, steam or fog. Light that crosses a texel keeps exp(-extinction x distance) of itself, whatever the medium's
+   own brightness, so a cloud dims what lies behind it; lit particles (RFC 0013) take the field's light already.
+   samples: width x height x 2 floats, in occlusion_cascades[0].samples' order: the extinction a world unit (0: clear)
+   and the medium's top (a world height: a ray piece that starts higher, on a roof, passes over it). width and height
+   must be occlusion_cascades[0]'s, or a present draws without the media. */
+typedef struct BTBHGPUSceneRadianceCascadesMedia {
+    uint32_t width;
+    uint32_t height;
+    const float *samples;
+} BTBHGPUSceneRadianceCascadesMedia;
+
+/* Sets the media the window's following presents and renders to targets draw with, copied at the call and kept until
+   the next; NULL: none (as before, byte for byte). BTBH_GPU_INVALID_ARGUMENT, keeping what it had: a NULL window or
+   samples, a size of 0 or over 1024, an extinction or top that isn't finite, an extinction below 0. report may be
+   NULL. Call it on the thread that presents, between presents. */
+BTBHGPUResult btbh_gpu_window_scene_set_radiance_cascades_media(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneRadianceCascadesMedia *media,
+    BTBHGPUSceneReport *report
+);
+#define BTBH_GPU_SCENE_HAS_RC_MEDIA_TRIAL 1
+
 /* Defined when btbh_gpu_window_scene_set_cel_look, btbh_gpu_scene_cel_look_defaults, BTBHGPUSceneCelLook, the
    BTBH_GPU_SCENE_CEL_* bits, BTBH_GPU_SCENE_BATCH_NO_CEL and BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS exist (RFC 0036
    phase 1, since 0.44.0). */

@@ -3272,6 +3272,8 @@ void btbh_gpu_window_destroy(BTBHGPUWindow *window) {
     btbh_gpu_window_release_canvas(window);
     btbh_gpu_window_release_aside_scene(window);
     btbh_gpu_window_release_scene(window);
+    free(window->rc_media_samples);
+    window->rc_media_samples = NULL;
     btbh_gpu_window_detach_sdf_terrains(window);
     btbh_gpu_window_release_custom_meshes(window);
     btbh_gpu_window_release_instance_buffers(window);

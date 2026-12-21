@@ -504,6 +504,11 @@ struct BTBHGPUWindow {
        effect_volume_budget_set is false), and what the last scene present did with its effect volumes. */
     BTBHGPUSceneEffectVolumeBudget effect_volume_budget;
     bool effect_volume_budget_set;
+    /* The HRC trial's media (btbh_gpu_window_scene_set_radiance_cascades_media): owned; NULL without. */
+    float *rc_media_samples;
+    uint32_t rc_media_width;
+    uint32_t rc_media_height;
+    uint64_t rc_media_revision;
     BTBHGPUSceneEffectVolumeStats effect_volume_stats;
     /* Lit volumes (RFC 0019 phase 1; btbh_gpu_scene.c): what btbh_gpu_window_scene_set_volumes set (copied, its volumes
        into volume_list, which volumes.volumes then points at), kept until the next call, for the window's frames;

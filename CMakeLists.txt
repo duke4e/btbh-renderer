@@ -794,6 +794,7 @@ if(BTBH_BUILD_GPU_SPIKE)
                 APPEND
                 _shader_dependencies
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_hrc_source_transport.hlsli"
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_hrc_media.hlsli"
             )
         endif()
         if(

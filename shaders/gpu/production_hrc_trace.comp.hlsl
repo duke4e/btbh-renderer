@@ -7,6 +7,9 @@ SamplerState directional_source_sampler : register(s2, space0);
 // RFC 0010: the sources' tops (R16F, the highest in each texel; -65504 where none is).
 Texture2D<float> source_top_texture : register(t3, space0);
 SamplerState source_top_sampler : register(s3, space0);
+// production_hrc_media.hlsli (read with media_enabled only).
+Texture2D<float2> media_texture : register(t4, space0);
+SamplerState media_sampler : register(s4, space0);
 RWTexture2D<float4> acceleration_output : register(u0, space1);
 
 cbuffer HRCTraceUniforms : register(b0, space2)
@@ -31,7 +34,9 @@ cbuffer HRCTraceUniforms : register(b0, space2)
     float4 sky_horizon_curve;
     // production_hrc_fresh_fans.hlsli
     uint fresh_fans;
-    uint3 padding;
+    // production_hrc_media.hlsli
+    uint media_enabled;
+    uint2 padding;
 };
 
 static const float pi = 3.14159265359f;
@@ -40,6 +45,7 @@ static const uint2 directional_source_tile = uint2(8u, 8u);
 static const uint directional_source_count = 64u;
 
 #include "production_hrc_source_transport.hlsli"
+#include "production_hrc_media.hlsli"
 #include "production_hrc_fresh_fans.hlsli"
 
 float2 rotation_vector(uint rotation)
@@ -239,11 +245,35 @@ float4 trace_display_segment(float2 start, float2 end)
             break;
         }
         const float sdf_source_cells = abs(field.x) * origin_cell.w;
-        distance_display += clamp(
+        const float step_display = clamp(
             sdf_source_cells * float(linear_scale) * 0.65f,
             0.35f * float(linear_scale),
             4.0f * float(linear_scale)
         );
+        if (media_enabled != 0u)
+        {
+            // The medium the step crosses, no farther than the piece's end, in parts of a texel at most, each at its
+            // middle. The steps themselves stay as they are: they decide what the march sees of the sources, so a
+            // clear medium changes nothing.
+            const float covered = min(step_display, segment_length - distance_display);
+            const uint parts = (uint)ceil(covered / float(linear_scale));
+            const float part_display = covered / float(max(parts, 1u));
+            [loop]
+            for (uint part = 0u; part < parts; ++part)
+            {
+                const float2 middle = (start + ray_direction *
+                    (distance_display + (float(part) + 0.5f) * part_display)) / float(linear_scale);
+                transmittance *= hrc_media_transmittance(
+                    media_texture,
+                    media_sampler,
+                    (middle + frame) / float2(field_dimensions),
+                    part_display / float(linear_scale),
+                    origin_cell.z,
+                    receiver_height
+                );
+            }
+        }
+        distance_display += step_display;
     }
     if (transmittance > 0.0f &&
         (any(end < 0.0f) || any(end >= float(display_size))))

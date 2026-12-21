@@ -16207,6 +16207,10 @@ static bool btbh_gpu_scene_prepare_frame(
        a prewarm and a refused present pass through too). */
     const bool radiance_cascades_held =
         views_clipped && post->radiance_cascades.tier != BTBH_GPU_SCENE_RC_OFF;
+    runtime->radiance_cascades.media_samples = window->rc_media_samples;
+    runtime->radiance_cascades.media_width = window->rc_media_width;
+    runtime->radiance_cascades.media_height = window->rc_media_height;
+    runtime->radiance_cascades.media_revision = window->rc_media_revision;
     const bool radiance_cascades_ready =
         !radiance_cascades_held &&
         btbh_gpu_radiance_cascades_runtime_prepare(
@@ -28340,6 +28344,51 @@ BTBHGPUResult btbh_gpu_window_scene_set_effect_volume_budget(
         report->message[0] = '\0';
     }
     return BTBH_GPU_OK;
+}
+
+BTBHGPUResult btbh_gpu_window_scene_set_radiance_cascades_media(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneRadianceCascadesMedia *media,
+    BTBHGPUSceneReport *report
+) {
+    const char *problem = NULL;
+    float *samples = NULL;
+    if (window == NULL) {
+        problem = "Radiance cascades media: the window is NULL";
+    } else if (media != NULL) {
+        if (media->samples == NULL || media->width == 0u || media->height == 0u || media->width > 1024u ||
+            media->height > 1024u) {
+            problem = "Radiance cascades media: no samples, or a size of 0 or over 1024";
+        }
+        const size_t count = problem == NULL ? (size_t)media->width * media->height : 0u;
+        for (size_t texel = 0u; texel < count && problem == NULL; ++texel) {
+            if (!isfinite(media->samples[texel * 2u]) || media->samples[texel * 2u] < 0.0f ||
+                !isfinite(media->samples[texel * 2u + 1u])) {
+                problem = "Radiance cascades media: a sample isn't finite, or an extinction is below 0";
+            }
+        }
+        if (problem == NULL) {
+            samples = malloc(count * 2u * sizeof(float));
+            if (samples == NULL) {
+                problem = "Radiance cascades media: out of memory";
+            } else {
+                (void)memcpy(samples, media->samples, count * 2u * sizeof(float));
+            }
+        }
+    }
+    const BTBHGPUResult result = problem != NULL ? BTBH_GPU_INVALID_ARGUMENT : BTBH_GPU_OK;
+    if (problem == NULL) {
+        free(window->rc_media_samples);
+        window->rc_media_samples = samples;
+        window->rc_media_width = media != NULL ? media->width : 0u;
+        window->rc_media_height = media != NULL ? media->height : 0u;
+        window->rc_media_revision += 1u;
+    }
+    if (report != NULL) {
+        report->result = result;
+        (void)snprintf(report->message, sizeof(report->message), "%s", problem != NULL ? problem : "");
+    }
+    return result;
 }
 
 void btbh_gpu_scene_effect_volume_budget_defaults(BTBHGPUSceneEffectVolumeBudget *budget) {

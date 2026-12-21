@@ -30,6 +30,16 @@ typedef struct BTBHGPUSceneRadianceCascadesRuntime {
     SDL_GPUSampler *hrc_point_sampler;
     SDL_GPUComputePipeline *hrc_reference_pipeline;
     SDL_GPUDevice *trial_device;
+    /* The trial's media: the window's samples (not owned), and the texture they were last uploaded to. */
+    const float *media_samples;
+    uint32_t media_width;
+    uint32_t media_height;
+    uint64_t media_revision;
+    SDL_GPUTexture *media_texture;
+    SDL_GPUTransferBuffer *media_transfer_buffer;
+    uint32_t media_texture_width;
+    uint32_t media_texture_height;
+    uint64_t media_uploaded_revision;
     SDL_GPUBuffer *emitter_buffer;
     /* RFC 0010: each emitter's top, one float in the records' order (0 with source_tops 0), for production_rc_source.
        The transfer buffer holds the records, then the tops from emitter_capacity records on. */
