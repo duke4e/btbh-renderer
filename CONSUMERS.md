@@ -724,6 +724,15 @@ NVIDIA's Vulkan driver it was read from another texel there). Ship the new shade
 mask was read wrong: with power-of-two ORM textures on pixel water nothing does (v2 and CHIMERA: a 0 px run against
 0.47.1 tells). Tyrian3D's workaround (the coordinate moved a whole texture on) can stay or go.
 
+In 0.48.0 (`v0.48.0`, 2026-12-21; four compiled shader files change, one new call and struct, no existing struct
+changed): the radiance cascades cost less at HIGH (their field 111 microseconds instead of 145 on an RTX 3070 Ti) with
+the same bytes, and take partly opaque media (RFC 0039, `BTBH_GPU_SCENE_HAS_RC_MEDIA`). For v2's smoke, dust and fog:
+`btbh_gpu_window_scene_set_radiance_cascades_media(window, &media, &report)` with `width` and `height` those of
+`occlusion_cascades[0]` and two floats a texel in the same order, the extinction a world unit and the medium's top. It
+is copied and stays until the next call; NULL clears it. Set it before the prewarm that should make its texture. The
+smoke's own look is still the host's: lit particles take the cascades' light already. Ship the new shader set: a Metal
+library older than the code isn't detected. CHIMERA, Tyrian3D and v1 need only a rebuild and draw 0.47.2's frames.
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025 phase 2, draft),

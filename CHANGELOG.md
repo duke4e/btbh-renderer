@@ -6,6 +6,24 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.48.0] — 2026-12-21
+
+0.48.0: cheaper radiance cascades at HIGH and partly opaque media in their field (RFC 0039), for v2's glow lighting.
+Four of the 214 compiled shader files change; a new call and struct, no existing struct changed. The renderer's check
+(`check.ps1`, Windows, Vulkan, RTX 3070 Ti): @GATE@. Not run on a Mac or a phone (nor was 0.47.0's to 0.47.2's Mac
+check, which is with the owner).
+
+- **The cascades work on the fans a frame reads.** With a valid temporal history the finish reads two of the four fans,
+  but the trace and the merges computed all four. They now do those two. HIGH's field costs 111 microseconds instead of
+  145 (RTX 3070 Ti); LOW's is unchanged at 83. No byte of the picture or the history changes: 64 frames against 0.47.2.
+  Beside older shaders (SPIR-V) every frame does all four, as before.
+- **Partly opaque media** (`btbh_gpu_window_scene_set_radiance_cascades_media`, `BTBH_GPU_SCENE_HAS_RC_MEDIA`): an
+  extinction and a top for each texel of the occlusion field, so smoke, dust or fog dims the glow behind it. A clear
+  medium draws the same bytes as none. About 40 microseconds more at HIGH. Media beside older shaders are refused, naming
+  the trace shader.
+- New test `btbh_gpu_rc_media_smoke`, and debug switches `BTBH_DEBUG_RC_ALL_FANS`, `BTBH_DEBUG_RC_BENCH` and
+  `BTBH_DEBUG_RC_DUMP`.
+
 ## [0.47.2] — 2026-12-19
 
 0.47.2: PIXEL_WATER's mask read right at a coordinate below zero with a texture whose size isn't a power of two, for

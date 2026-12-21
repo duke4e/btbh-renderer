@@ -67,6 +67,7 @@ typedef struct BTBHGPUSceneShaderCheck {
     bool has_world_detail_table;
     /* RFC 0010: the radiance cascades' trace shader reads the sources' tops (btbh_gpu_scene_check_rc_shader). */
     bool has_source_top;
+    bool has_rc_media;
     /* RFC 0013: a static vertex shader reads the instance's UV rect (btbh_gpu_scene_check_uv_rect_shaders). */
     bool has_instance_uv_rect;
     /* RFC 0013 phase 2: a lit particle or scene fragment shader reads the particle transmittance map
@@ -11786,6 +11787,7 @@ static const BTBHGPUSceneShaderCheck *btbh_gpu_scene_shader_check(BTBHGPUSceneRu
     fresh.has_world_detail = btbh_gpu_scene_bytes_name(bytes, byte_count, "world_detail_normal_texture");
     fresh.has_world_detail_table = btbh_gpu_scene_bytes_name(bytes, byte_count, "world_detail_maps");
     fresh.has_source_top = btbh_gpu_scene_bytes_name(bytes, byte_count, "source_top_texture");
+    fresh.has_rc_media = btbh_gpu_scene_bytes_name(bytes, byte_count, "media_enabled");
     fresh.has_instance_uv_rect = btbh_gpu_scene_bytes_name(bytes, byte_count, "instance_uv_rect");
     fresh.has_particle_transmittance = btbh_gpu_scene_bytes_name(bytes, byte_count, "particle_transmittance_texture");
     fresh.has_clip_distance = btbh_gpu_scene_spirv_has_clip_distance(bytes, byte_count);
@@ -11888,16 +11890,20 @@ static bool btbh_gpu_scene_check_scene_shader(
    word (the tops texture and the switch go unread), so every source would light every height. With the switch on and
    the cascades running, the trace shader beside the post shaders (production_hrc_trace.comp, built with its
    siblings) must name source_top_texture. Read once per path, as the scene shaders are; Metal libraries aren't
-   checked. False, with the report set (BTBH_GPU_INVALID_ARGUMENT, the path), when it doesn't. */
+   checked. False, with the report set (BTBH_GPU_INVALID_ARGUMENT, the path), when it doesn't. RFC 0039: the same for
+   media; without them, shaders from before 0.48.0 keep the cascades working on all four fans. */
 static bool btbh_gpu_scene_check_rc_shader(
     BTBHGPUSceneRuntime *runtime,
     const BTBHGPUScenePost *post,
     const char *post_fragment_shader_path,
     BTBHGPUShaderFormat shader_format,
     bool radiance_cascades_active,
+    bool media,
     BTBHGPUSceneReport *report
 ) {
-    if (!radiance_cascades_active || post->radiance_cascades.source_tops == 0u ||
+    const bool tops = post->radiance_cascades.source_tops != 0u;
+    runtime->radiance_cascades.shaders_have_media = true;
+    if (!radiance_cascades_active ||
         shader_format != BTBH_GPU_SHADER_FORMAT_SPIRV || post_fragment_shader_path == NULL) {
         return true;
     }
@@ -11906,7 +11912,16 @@ static bool btbh_gpu_scene_check_rc_shader(
         return true;
     }
     const BTBHGPUSceneShaderCheck *checked = btbh_gpu_scene_shader_check(runtime, trace_path);
-    if (checked == NULL || checked->has_source_top) {
+    if (checked == NULL) {
+        return true;
+    }
+    runtime->radiance_cascades.shaders_have_media = checked->has_rc_media;
+    if (media && !checked->has_rc_media) {
+        btbh_gpu_scene_file_error(report, "radiance cascades media are set, and the radiance cascades' trace shader",
+            "doesn't read them (build the shaders from 0.48.0 or later)", trace_path);
+        return false;
+    }
+    if (!tops || checked->has_source_top) {
         return true;
     }
     btbh_gpu_scene_file_error(report, "radiance_cascades.source_tops is on, and the radiance cascades' trace shader",
@@ -22636,6 +22651,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             post_fragment_shader_path,
             shader_format,
             setup.radiance_cascades_active,
+            window->rc_media_samples != NULL,
             report
         ) ||
         !btbh_gpu_scene_check_uv_rect_shaders(
@@ -27357,6 +27373,7 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
             post_fragment_shader_path,
             shader_format,
             setup.radiance_cascades_active,
+            window->rc_media_samples != NULL,
             report
         ) ||
         !btbh_gpu_scene_check_uv_rect_shaders(

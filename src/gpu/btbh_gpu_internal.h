@@ -504,7 +504,7 @@ struct BTBHGPUWindow {
        effect_volume_budget_set is false), and what the last scene present did with its effect volumes. */
     BTBHGPUSceneEffectVolumeBudget effect_volume_budget;
     bool effect_volume_budget_set;
-    /* The HRC trial's media (btbh_gpu_window_scene_set_radiance_cascades_media): owned; NULL without. */
+    /* RFC 0039's media (btbh_gpu_window_scene_set_radiance_cascades_media): owned; NULL without. */
     float *rc_media_samples;
     uint32_t rc_media_width;
     uint32_t rc_media_height;

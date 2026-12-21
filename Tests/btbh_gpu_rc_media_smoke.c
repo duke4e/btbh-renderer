@@ -1,19 +1,19 @@
-/* The HRC trial's checks and measurements (experiment/hrc-trial; the switches are described in
- * btbh_gpu_radiance_cascades.c). Rendered into a target in a hidden window, on a debug device except when measuring.
+/* RFC 0039 (0.48.0): the radiance cascades work on the two fans a frame with a history reads, and take partly opaque
+ * media. Rendered into a target through a kept view in a hidden window, on a debug device except when measuring.
  *
- * btbh_gpu_hrc_trial_smoke [bytes [<directory>]]
+ * btbh_gpu_rc_media_smoke [bytes [<directory>]]
  *   Eight frames of a city at night while the field moves by whole texels and a glow moves, at Low and High, with
- *   source_tops 0 and 1, additive and not. BTBH_GPU_HRC_FRESH must change nothing, with the tent and without: neither a
- *   pixel nor a byte of the history. With a directory the frames drawn with no switch set are written there raw, to
- *   compare builds.
- *   Then media: clear ones (extinction 0) draw the field byte for byte as none; a band of
- *   smoke across the pillars' scene leaves exp(-extinction x its depth) of the light behind it, to 4 %, nothing changed
- *   in front of it; one below the ground's height is passed over; the refusals keep what was set.
- * btbh_gpu_hrc_trial_smoke quality <directory>
- *   Two scenes (one small light among thin pillars; the city), Low and High, all four fans fresh: the field with no
- *   switch, with each tent, and brute force (BTBH_GPU_HRC_REFERENCE), as RGBA16F dumps and PNGs.
- * btbh_gpu_hrc_trial_smoke bench <repeats>
- *   Each pass's GPU time (BTBH_GPU_HRC_BENCH) in the city at 1920 x 1080, the switches in turn, ten rounds.
+ *   source_tops 0 and 1, additive and not: two fans draw every pixel and every byte of the history as all four do
+ *   (BTBH_DEBUG_RC_ALL_FANS). With a directory the frames are written there raw, to compare builds.
+ *   Then media: clear ones (extinction 0) draw the field byte for byte as none; a band of smoke across the pillars'
+ *   scene leaves exp(-extinction x its depth) of the light behind it, to 4 %, nothing changed in front of it; one below
+ *   the ground's height is passed over; one of another size than the field is left out; the refusals keep what was set.
+ * btbh_gpu_rc_media_smoke old <shader directory> <directory>
+ *   The same frames with an earlier release's shaders (0.10.0 or later), written there; then a render with media set is
+ *   refused, naming the trace shader.
+ * btbh_gpu_rc_media_smoke bench <repeats>
+ *   Each pass's GPU time (BTBH_DEBUG_RC_BENCH) in the city at 1920 x 1080: all four fans, two, and two with media, ten
+ *   rounds.
  *
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
 #undef NDEBUG
@@ -276,7 +276,6 @@ typedef struct Options {
     BTBHGPUSceneRadianceCascadesTier tier;
     bool additive;
     uint8_t source_tops;
-    bool tall; /* the field's occluders too high for a ray piece to climb over */
 } Options;
 
 typedef struct Scene {
@@ -352,7 +351,7 @@ static void add_emitter(Scene *scene, float x, float y, float z, float radius, f
 
 /* The occlusion field as Be The Bullet Hell v2 writes it (btbh_gpu_rc_tops_smoke.c, build_field): 0 and the house's
    top where a texel's centre is in a house, elsewhere the distance to the nearest inside centre, and its top. */
-static void build_field(Scene *scene, float origin_x, float origin_z, float cell, uint32_t size, bool tall) {
+static void build_field(Scene *scene, float origin_x, float origin_z, float cell, uint32_t size) {
     static uint8_t inside[FIELD_MAX * FIELD_MAX];
     for (uint32_t texel = 0u; texel < size * size; ++texel) {
         const float x = origin_x + ((float)(texel % size) + 0.5f) * cell;
@@ -381,7 +380,7 @@ static void build_field(Scene *scene, float origin_x, float origin_z, float cell
             }
         }
         scene->samples[texel * 2u] = nearest < 1.0e6f ? sqrtf(nearest) : 1.0e6f;
-        scene->samples[texel * 2u + 1u] = tall ? 1000.0f : top;
+        scene->samples[texel * 2u + 1u] = top;
     }
 }
 
@@ -470,7 +469,7 @@ static void build_scene(BTBHGPUCustomMesh *cube, const Options *options, uint32_
     const float half = 0.5f * cell * (float)size;
     const float origin_x = -half + cell * (frame >= 3u ? 1.0f : 0.0f);
     const float origin_z = -half - cell * (frame >= 5u ? 2.0f : 0.0f);
-    build_field(scene, origin_x, origin_z, cell, size, options->tall);
+    build_field(scene, origin_x, origin_z, cell, size);
     cascades->occlusion_cascade_count = 1u;
     cascades->occlusion_cascades[0].origin_world_x = origin_x;
     cascades->occlusion_cascades[0].origin_world_z = origin_z;
@@ -501,13 +500,8 @@ static void set_switch(const char *name, const char *value) {
     }
 }
 
-static void set_switches(const char *fresh, const char *tent, const char *reference) {
-    set_switch("BTBH_GPU_HRC_FRESH", fresh);
-    set_switch("BTBH_GPU_HRC_TENT", tent);
-    set_switch("BTBH_GPU_HRC_REFERENCE", reference);
-}
-
-static void render(SmokeWindow *smoke, const Options *options, uint32_t frame) {
+static BTBHGPUSceneReport render_expecting(SmokeWindow *smoke, const Options *options, uint32_t frame,
+    BTBHGPUResult expected) {
     static Scene scene;
     build_scene(smoke->cube, options, frame, &scene);
     BTBHGPUSceneReport report;
@@ -523,6 +517,10 @@ static void render(SmokeWindow *smoke, const Options *options, uint32_t frame) {
         &scene.lighting, &scene.post, &scene.instances[0][0], scene.count, scene.count, scene.batches,
         NULL, NULL, scene.count, 12u, 14u, 20u, 255u, &view, &report
     );
+    if (expected != BTBH_GPU_OK) {
+        assert(result == expected);
+        return report;
+    }
     if (result != BTBH_GPU_OK || report.radiance_cascades.active_tier != options->tier) {
         fprintf(stderr, "%s: result %d, cascades tier %d (fallback %d): %s\n", options->name, (int)result,
             (int)report.radiance_cascades.active_tier, (int)report.radiance_cascades.fallback_reason, report.message);
@@ -535,13 +533,19 @@ static void render(SmokeWindow *smoke, const Options *options, uint32_t frame) {
         fprintf(stderr, "%s: frame %u: history %u\n", options->name, frame, history);
     }
     assert(history == (frame > 0u ? 1u : 0u));
+    return report;
+}
+
+static void render(SmokeWindow *smoke, const Options *options, uint32_t frame) {
+    (void)render_expecting(smoke, options, frame, BTBH_GPU_OK);
 }
 
 /* ------------------------------------------------------------------------------------------------- bytes */
 
 typedef struct Sequence {
+    float fans[FRAME_COUNT]; /* 2 or 4: how many fans the frame's trace and merges worked on */
     uint8_t *images[FRAME_COUNT];
-    void *fields[FRAME_COUNT]; /* the history each frame wrote; NULL where the build has no BTBH_GPU_HRC_DUMP */
+    void *fields[FRAME_COUNT]; /* the history each frame wrote; NULL where the build has no BTBH_DEBUG_RC_DUMP */
     size_t field_size;
 } Sequence;
 
@@ -550,17 +554,19 @@ static Sequence render_sequence(SmokeWindow *smoke, const Options *options, cons
     memset(&sequence, 0, sizeof(sequence));
     for (uint32_t frame = 0u; frame < FRAME_COUNT; ++frame) {
         (void)SDL_RemovePath(dump);
-        set_switch("BTBH_GPU_HRC_DUMP", dump);
+        set_switch("BTBH_DEBUG_RC_DUMP", dump);
         render(smoke, options, frame);
-        set_switch("BTBH_GPU_HRC_DUMP", NULL);
+        set_switch("BTBH_DEBUG_RC_DUMP", NULL);
         sequence.images[frame] = read_texture(smoke->window, smoke->target);
         size_t size = 0u;
         uint8_t *both = SDL_LoadFile(dump, &size);
         if (both != NULL) {
-            sequence.field_size = size / 2u;
-            sequence.fields[frame] = malloc(size / 2u);
+            const size_t field_size = (size - sizeof(float)) / 2u;
+            sequence.field_size = field_size;
+            sequence.fields[frame] = malloc(field_size);
             assert(sequence.fields[frame] != NULL);
-            memcpy(sequence.fields[frame], both + size / 2u, size / 2u);
+            memcpy(sequence.fields[frame], both + field_size, field_size);
+            memcpy(&sequence.fans[frame], both + field_size * 2u, sizeof(float));
             SDL_free(both);
         }
     }
@@ -587,9 +593,10 @@ static void compare(const SmokeWindow *smoke, const Sequence *a, const Sequence 
     }
 }
 
-static void check_bytes(SmokeWindow *smoke, const char *directory) {
+/* fresh: the shaders know the two fans (0.48.0 or later); with older ones every frame works on all four. */
+static void check_bytes(SmokeWindow *smoke, const char *directory, bool fresh) {
     char dump[1200];
-    (void)snprintf(dump, sizeof(dump), "%sbtbh-hrc-trial-%llu.bin", SDL_GetPrefPath("btbh", "hrc-trial"),
+    (void)snprintf(dump, sizeof(dump), "%sbtbh-rc-bytes-%llu.bin", SDL_GetPrefPath("btbh", "rc-media-smoke"),
         (unsigned long long)SDL_GetTicksNS());
     uint32_t failures = 0u;
     for (uint32_t index = 0u; index < 8u; ++index) {
@@ -603,39 +610,35 @@ static void check_bytes(SmokeWindow *smoke, const char *directory) {
         };
         (void)snprintf(name, sizeof(name), "%s-tops%u-%s", (index & 1u) != 0u ? "high" : "low", options.source_tops,
             options.additive ? "additive" : "on");
-        set_switches(NULL, NULL, NULL);
-        Sequence off = render_sequence(smoke, &options, dump);
+        Sequence two = render_sequence(smoke, &options, dump);
         Sequence again = render_sequence(smoke, &options, dump);
-        set_switches("1", NULL, NULL);
-        Sequence fresh = render_sequence(smoke, &options, dump);
-        set_switches(NULL, "1", NULL);
-        Sequence tent = render_sequence(smoke, &options, dump);
-        set_switches("1", "1", NULL);
-        Sequence both = render_sequence(smoke, &options, dump);
-        set_switches(NULL, NULL, NULL);
-        uint32_t counts[8];
-        compare(smoke, &off, &again, &counts[0], &counts[1]);
-        compare(smoke, &off, &fresh, &counts[2], &counts[3]);
-        compare(smoke, &tent, &both, &counts[4], &counts[5]);
-        compare(smoke, &off, &tent, &counts[6], &counts[7]);
-        printf("%-22s %u frames; differing pictures/histories: again %u/%u, fresh fans %u/%u, fresh fans with the "
-            "tent %u/%u (the tent itself %u/%u)%s\n", name, FRAME_COUNT, counts[0], counts[1], counts[2], counts[3],
-            counts[4], counts[5], counts[6], counts[7], off.fields[0] == NULL ? "; no dump in this build" : "");
-        for (uint32_t count = 0u; count < 6u; ++count) {
+        set_switch("BTBH_DEBUG_RC_ALL_FANS", "1");
+        Sequence all = render_sequence(smoke, &options, dump);
+        set_switch("BTBH_DEBUG_RC_ALL_FANS", NULL);
+        uint32_t counts[4];
+        compare(smoke, &two, &again, &counts[0], &counts[1]);
+        compare(smoke, &two, &all, &counts[2], &counts[3]);
+        for (uint32_t frame = 0u; frame < FRAME_COUNT; ++frame) {
+            assert(two.fields[frame] != NULL && all.fields[frame] != NULL);
+            /* The first frame has no history. */
+            assert(two.fans[frame] == (fresh && frame > 0u ? 2.0f : 4.0f));
+            assert(all.fans[frame] == 4.0f);
+        }
+        printf("%-22s %u frames; differing pictures/histories: again %u/%u, all four fans %u/%u\n", name, FRAME_COUNT,
+            counts[0], counts[1], counts[2], counts[3]);
+        for (uint32_t count = 0u; count < 4u; ++count) {
             failures += counts[count];
         }
         if (directory != NULL) {
             for (uint32_t frame = 0u; frame < FRAME_COUNT; ++frame) {
                 char path[1200];
                 (void)snprintf(path, sizeof(path), "%s/%s-%u.rgba", directory, name, frame);
-                assert(SDL_SaveFile(path, off.images[frame], (size_t)smoke->width * smoke->height * 4u));
+                assert(SDL_SaveFile(path, two.images[frame], (size_t)smoke->width * smoke->height * 4u));
             }
         }
-        free_sequence(&off);
+        free_sequence(&two);
         free_sequence(&again);
-        free_sequence(&fresh);
-        free_sequence(&tent);
-        free_sequence(&both);
+        free_sequence(&all);
     }
     assert(failures == 0u);
 }
@@ -670,9 +673,9 @@ static uint16_t *render_media(SmokeWindow *smoke, BTBHGPUSceneRadianceCascadesTi
     const BTBHGPUSceneRadianceCascadesMedia media = { .width = cells, .height = cells, .samples = samples };
     assert(btbh_gpu_window_scene_set_radiance_cascades_media(smoke->window, extinction != NULL ? &media : NULL, NULL) ==
         BTBH_GPU_OK);
-    set_switch("BTBH_GPU_HRC_DUMP", dump);
+    set_switch("BTBH_DEBUG_RC_DUMP", dump);
     render(smoke, &options, 0u);
-    set_switch("BTBH_GPU_HRC_DUMP", NULL);
+    set_switch("BTBH_DEBUG_RC_DUMP", NULL);
     assert(btbh_gpu_window_scene_set_radiance_cascades_media(smoke->window, NULL, NULL) == BTBH_GPU_OK);
     size_t bytes = 0u;
     uint16_t *field = SDL_LoadFile(dump, &bytes);
@@ -684,7 +687,7 @@ static uint16_t *render_media(SmokeWindow *smoke, BTBHGPUSceneRadianceCascadesTi
 
 static void check_media(SmokeWindow *smoke) {
     char dump[1200];
-    (void)snprintf(dump, sizeof(dump), "%sbtbh-hrc-media-%llu.bin", SDL_GetPrefPath("btbh", "hrc-trial"),
+    (void)snprintf(dump, sizeof(dump), "%sbtbh-rc-media-%llu.bin", SDL_GetPrefPath("btbh", "rc-media-smoke"),
         (unsigned long long)SDL_GetTicksNS());
     uint32_t failures = 0u;
     for (uint32_t tier_index = 0u; tier_index < 2u; ++tier_index) {
@@ -737,6 +740,22 @@ static void check_media(SmokeWindow *smoke) {
         SDL_free(none);
         SDL_free(empty);
     }
+    /* Media of another size than the field are left out: the picture is as without. */
+    {
+        const Options options = { .name = "other size", .place = PLACE_PILLARS, .tier = BTBH_GPU_SCENE_RC_HIGH,
+            .additive = true };
+        render(smoke, &options, 0u);
+        uint8_t *without = read_texture(smoke->window, smoke->target);
+        const float thick[8] = { 5.0f, 9.0f, 5.0f, 9.0f, 5.0f, 9.0f, 5.0f, 9.0f };
+        const BTBHGPUSceneRadianceCascadesMedia other = { .width = 2u, .height = 2u, .samples = thick };
+        assert(btbh_gpu_window_scene_set_radiance_cascades_media(smoke->window, &other, NULL) == BTBH_GPU_OK);
+        render(smoke, &options, 0u);
+        uint8_t *with = read_texture(smoke->window, smoke->target);
+        failures += memcmp(without, with, (size_t)smoke->width * smoke->height * 4u) != 0;
+        assert(btbh_gpu_window_scene_set_radiance_cascades_media(smoke->window, NULL, NULL) == BTBH_GPU_OK);
+        free(without);
+        free(with);
+    }
     float bad[2] = { -0.1f, 1.0f };
     BTBHGPUSceneRadianceCascadesMedia media = { .width = 1u, .height = 1u, .samples = bad };
     BTBHGPUSceneReport report;
@@ -756,51 +775,29 @@ static void check_media(SmokeWindow *smoke) {
     assert(failures == 0u);
 }
 
-/* ----------------------------------------------------------------------------------------- quality and cost */
-
-static void write_quality(SmokeWindow *smoke, const char *directory) {
-    static const char *const modes[4][3] = {
-        { "off", NULL, NULL }, { "tent8", "1", NULL }, { "tent4", "2", NULL }, { "reference", NULL, "1" }
-    };
-    for (uint32_t index = 0u; index < 4u; ++index) {
-        const Options options = {
-            .name = (index & 2u) != 0u ? "city" : "pillars",
-            .place = (index & 2u) != 0u ? PLACE_CITY : PLACE_PILLARS,
-            .tier = (index & 1u) != 0u ? BTBH_GPU_SCENE_RC_HIGH : BTBH_GPU_SCENE_RC_LOW,
-            .source_tops = 0u,
-            .additive = true,
-            .tall = true,
-        };
-        for (uint32_t mode = 0u; mode < 4u; ++mode) {
-            char path[1200];
-            (void)snprintf(path, sizeof(path), "%s/%s-%s-%s", directory, options.name,
-                (index & 1u) != 0u ? "high" : "low", modes[mode][0]);
-            char file[1220];
-            (void)snprintf(file, sizeof(file), "%s.bin", path);
-            set_switches(NULL, modes[mode][1], modes[mode][2]);
-            set_switch("BTBH_GPU_HRC_DUMP", file);
-            render(smoke, &options, 0u);
-            set_switch("BTBH_GPU_HRC_DUMP", NULL);
-            uint8_t *image = read_texture(smoke->window, smoke->target);
-            (void)snprintf(file, sizeof(file), "%s.png", path);
-            assert(btbh_gpu_write_png_rgba8(file, smoke->width, smoke->height, image) == BTBH_GPU_OK);
-            free(image);
-            printf("%s\n", path);
-        }
-    }
-    set_switches(NULL, NULL, NULL);
+static void check_old_shaders(SmokeWindow *smoke, const char *shader_directory) {
+    const Options options = { .name = "old shaders", .place = PLACE_CITY, .tier = BTBH_GPU_SCENE_RC_HIGH,
+        .additive = true };
+    static float samples[FIELD_MAX * FIELD_MAX * 2u];
+    const BTBHGPUSceneRadianceCascadesMedia media = { .width = 64u, .height = 64u, .samples = samples };
+    assert(btbh_gpu_window_scene_set_radiance_cascades_media(smoke->window, &media, NULL) == BTBH_GPU_OK);
+    const BTBHGPUSceneReport report = render_expecting(smoke, &options, 0u, BTBH_GPU_INVALID_ARGUMENT);
+    assert(btbh_gpu_window_scene_set_radiance_cascades_media(smoke->window, NULL, NULL) == BTBH_GPU_OK);
+    char trace_path[1200];
+    (void)snprintf(trace_path, sizeof(trace_path), "%s/production_hrc_trace.comp", shader_directory);
+    printf("old shaders, media: refused: %s\n", report.message);
+    assert(smoke_message_names(report.message, sizeof(report.message), trace_path));
 }
 
+/* ----------------------------------------------------------------------------------------- cost */
+
 static void measure(SmokeWindow *smoke, const char *repeats) {
-    static const char *const modes[5][3] = {
-        { "off", NULL, NULL }, { "fresh", "1", NULL }, { "tent", NULL, "1" }, { "fresh+tent", "1", "1" },
-        { "media", NULL, NULL }
-    };
+    static const char *const modes[3] = { "all", "two", "media" };
     /* Four clouds six units wide, everywhere else clear: every step reads the medium. */
     static float smoke_samples[FIELD_MAX * FIELD_MAX * 2u];
     for (uint32_t round = 0u; round < 10u; ++round) {
-        for (uint32_t index = 0u; index < 10u; ++index) {
-            const uint32_t mode = (index / 2u + round) % 5u;
+        for (uint32_t index = 0u; index < 6u; ++index) {
+            const uint32_t mode = (index / 2u + round) % 3u;
             const Options options = {
                 .name = "city",
                 .place = PLACE_CITY,
@@ -808,7 +805,7 @@ static void measure(SmokeWindow *smoke, const char *repeats) {
                 .source_tops = 1u,
                 .additive = true,
             };
-            set_switches(modes[mode][1], modes[mode][2], NULL);
+            set_switch("BTBH_DEBUG_RC_ALL_FANS", mode == 0u ? "1" : NULL);
             const uint32_t cells = options.tier == BTBH_GPU_SCENE_RC_LOW ? 32u : 64u;
             for (uint32_t texel = 0u; texel < cells * cells; ++texel) {
                 const float x = fabsf(((float)(texel % cells) + 0.5f) * 32.0f / (float)cells - 16.0f) - 7.0f;
@@ -819,19 +816,19 @@ static void measure(SmokeWindow *smoke, const char *repeats) {
             const BTBHGPUSceneRadianceCascadesMedia media = {
                 .width = cells, .height = cells, .samples = smoke_samples
             };
-            assert(btbh_gpu_window_scene_set_radiance_cascades_media(smoke->window, mode == 4u ? &media : NULL, NULL) ==
+            assert(btbh_gpu_window_scene_set_radiance_cascades_media(smoke->window, mode == 2u ? &media : NULL, NULL) ==
                 BTBH_GPU_OK);
             render(smoke, &options, 0u);
             render(smoke, &options, 1u);
             /* Both phases of the history. */
-            fprintf(stderr, "== %s %s\n", (index & 1u) != 0u ? "high" : "low", modes[mode][0]);
-            set_switch("BTBH_GPU_HRC_BENCH", repeats);
+            fprintf(stderr, "== %s %s\n", (index & 1u) != 0u ? "high" : "low", modes[mode]);
+            set_switch("BTBH_DEBUG_RC_BENCH", repeats);
             render(smoke, &options, 2u);
             render(smoke, &options, 2u);
-            set_switch("BTBH_GPU_HRC_BENCH", NULL);
+            set_switch("BTBH_DEBUG_RC_BENCH", NULL);
         }
     }
-    set_switches(NULL, NULL, NULL);
+    set_switch("BTBH_DEBUG_RC_ALL_FANS", NULL);
 }
 
 int main(int argc, char **argv) {
@@ -839,12 +836,12 @@ int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "bytes";
     const char *argument = argc > 2 ? argv[2] : NULL;
     const bool bench = strcmp(mode, "bench") == 0;
-    const bool quality = strcmp(mode, "quality") == 0;
-    if ((bench || quality) && argument == NULL) {
-        fprintf(stderr, "%s needs its argument\n", mode);
+    const bool old = strcmp(mode, "old") == 0;
+    if ((bench && argument == NULL) || (old && argc < 4)) {
+        fprintf(stderr, "%s needs its arguments\n", mode);
         return 2;
     }
-    if (!load_shader_paths(&shader_paths, BTBH_GPU_SMOKE_SHADER_DIR)) {
+    if (!load_shader_paths(&shader_paths, old ? argument : BTBH_GPU_SMOKE_SHADER_DIR)) {
         return SMOKE_SKIP;
     }
     (void)SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
@@ -862,10 +859,10 @@ int main(int argc, char **argv) {
     }
     SmokeWindow smoke;
     memset(&smoke, 0, sizeof(smoke));
-    smoke.width = bench ? 1920u : quality ? 768u : 256u;
-    smoke.height = bench ? 1080u : quality ? 768u : 256u;
+    smoke.width = bench ? 1920u : 256u;
+    smoke.height = bench ? 1080u : 256u;
     const BTBHGPUWindowDescriptor descriptor = {
-        .title = "BTBH HRC trial", .width = 320, .height = 180, .hidden = 1, .high_pixel_density = 0,
+        .title = "BTBH RC media smoke", .width = 320, .height = 180, .hidden = 1, .high_pixel_density = 0,
     };
     BTBHGPUWindowReport window_report;
     memset(&window_report, 0, sizeof(window_report));
@@ -879,16 +876,17 @@ int main(int argc, char **argv) {
     assert(smoke.target != NULL);
     if (bench) {
         measure(&smoke, argument);
-    } else if (quality) {
-        write_quality(&smoke, argument);
+    } else if (old) {
+        check_bytes(&smoke, argv[3], false);
+        check_old_shaders(&smoke, argument);
     } else {
-        check_bytes(&smoke, argument);
+        check_bytes(&smoke, argument, true);
         check_media(&smoke);
     }
     btbh_gpu_texture_destroy(smoke.target);
     btbh_gpu_custom_mesh_destroy(smoke.cube);
     btbh_gpu_window_destroy(smoke.window);
     btbh_gpu_device_destroy(device);
-    puts("btbh_gpu_hrc_trial_smoke: passed");
+    puts("btbh_gpu_rc_media_smoke: passed");
     return 0;
 }

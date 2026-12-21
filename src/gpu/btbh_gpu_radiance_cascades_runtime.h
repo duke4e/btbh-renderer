@@ -26,11 +26,13 @@ typedef struct BTBHGPUSceneRadianceCascadesRuntime {
     SDL_GPUGraphicsPipeline *material_source_pipelines[2];
     SDL_GPUGraphicsPipeline *compose_pipeline;
     SDL_GPUSampler *sampler;
-    /* The HRC trial's (btbh_gpu_hrc_trial_switches): made only with their switch on. */
+    /* RFC 0039: reads the acceleration and radiance atlases when only two of the four fans were written. */
     SDL_GPUSampler *hrc_point_sampler;
-    SDL_GPUComputePipeline *hrc_reference_pipeline;
-    SDL_GPUDevice *trial_device;
-    /* The trial's media: the window's samples (not owned), and the texture they were last uploaded to. */
+    /* RFC 0039: the trace shader is 0.48.0's or later (btbh_gpu_scene_check_rc_shader): it knows the fresh fans and the
+       media. */
+    bool shaders_have_media;
+    SDL_GPUDevice *gpu_device;
+    /* RFC 0039's media: the window's samples (not owned), and the texture they were last uploaded to. */
     const float *media_samples;
     uint32_t media_width;
     uint32_t media_height;

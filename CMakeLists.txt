@@ -304,7 +304,6 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_hrc_merge_down.comp|compute"
         "production_hrc_reproject.comp|compute"
         "production_hrc_finish.comp|compute"
-        "production_hrc_reference.comp|compute"
         "production_hrc_blur.comp|compute"
         "production_hrc_resolve.comp|compute"
         "production_hrc_reconstruct.comp|compute"
@@ -787,8 +786,7 @@ if(BTBH_BUILD_GPU_SPIKE)
         endif()
         if(
             _shader_name STREQUAL "production_hrc_trace.comp" OR
-            _shader_name STREQUAL "production_hrc_finish.comp" OR
-            _shader_name STREQUAL "production_hrc_reference.comp"
+            _shader_name STREQUAL "production_hrc_finish.comp"
         )
             list(
                 APPEND
@@ -813,13 +811,6 @@ if(BTBH_BUILD_GPU_SPIKE)
                 APPEND
                 _shader_dependencies
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_hrc_fresh_fans.hlsli"
-            )
-        endif()
-        if(_shader_name STREQUAL "production_hrc_reference.comp")
-            list(
-                APPEND
-                _shader_dependencies
-                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_hrc_finish.comp.hlsl"
             )
         endif()
         # RFC 0021: the half-resolution reflections' passes are the resolve's source with BTBH_SSR_PASS.
@@ -3190,35 +3181,36 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(NAME btbh_gpu_rc_tops_smoke COMMAND btbh_gpu_rc_tops_smoke)
         set_tests_properties(btbh_gpu_rc_tops_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
-        # The HRC trial (experiment/hrc-trial): its switches change no byte where they must not; also its measurements.
-        add_executable(btbh_gpu_hrc_trial_smoke
-            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_hrc_trial_smoke.c"
+        # RFC 0039 (0.48.0): the cascades' two fresh fans change no byte, partly opaque media dim as they should; also
+        # each cascade pass's GPU time (bench).
+        add_executable(btbh_gpu_rc_media_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_rc_media_smoke.c"
         )
         target_include_directories(
-            btbh_gpu_hrc_trial_smoke
+            btbh_gpu_rc_media_smoke
             PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
         )
-        target_compile_definitions(btbh_gpu_hrc_trial_smoke
+        target_compile_definitions(btbh_gpu_rc_media_smoke
             PRIVATE
                 SDL_MAIN_HANDLED
                 BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
         )
         target_link_libraries(
-            btbh_gpu_hrc_trial_smoke
+            btbh_gpu_rc_media_smoke
             PRIVATE
                 btbh_gpu
                 SDL3::SDL3-static
         )
         if(MSVC)
-            target_compile_options(btbh_gpu_hrc_trial_smoke PRIVATE /W4 /WX)
+            target_compile_options(btbh_gpu_rc_media_smoke PRIVATE /W4 /WX)
         else()
-            target_compile_options(btbh_gpu_hrc_trial_smoke PRIVATE
+            target_compile_options(btbh_gpu_rc_media_smoke PRIVATE
                 -Wall -Wextra -Wpedantic -Werror
             )
         endif()
-        add_dependencies(btbh_gpu_hrc_trial_smoke btbh_gpu_shaders)
-        add_test(NAME btbh_gpu_hrc_trial_smoke COMMAND btbh_gpu_hrc_trial_smoke)
-        set_tests_properties(btbh_gpu_hrc_trial_smoke PROPERTIES SKIP_RETURN_CODE 77)
+        add_dependencies(btbh_gpu_rc_media_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_rc_media_smoke COMMAND btbh_gpu_rc_media_smoke)
+        set_tests_properties(btbh_gpu_rc_media_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
         # RFC 0012 (0.11.0): lifted batches against meshes lifted on the CPU, through every pass that draws them; the
         # lift with a world-detail table; the refusals; prewarm; and the queued custom-mesh updates (hidden windows).

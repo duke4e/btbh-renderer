@@ -10,8 +10,8 @@ extern "C" {
 
 /* The version of this API (semver, COORDINATION.md); release tags are v<major>.<minor>.<patch>. */
 #define BTBH_GPU_VERSION_MAJOR 0
-#define BTBH_GPU_VERSION_MINOR 47
-#define BTBH_GPU_VERSION_PATCH 2
+#define BTBH_GPU_VERSION_MINOR 48
+#define BTBH_GPU_VERSION_PATCH 0
 
 #define BTBH_GPU_DRIVER_NAME_CAPACITY 32u
 /* Lamps (street lamps, car headlights) a scene draw weighs per pixel (BTBHGPUSceneLighting.lamp_*). */
@@ -6229,12 +6229,15 @@ typedef struct BTBHGPUSceneEffectVolumeStats {
 
 void btbh_gpu_window_scene_effect_volume_stats(const BTBHGPUWindow *window, BTBHGPUSceneEffectVolumeStats *stats);
 
-/* EXPERIMENTAL (the HRC trial; in no release): partly opaque media in the radiance cascades' field, such as dust,
-   smoke, steam or fog. Light that crosses a texel keeps exp(-extinction x distance) of itself, whatever the medium's
-   own brightness, so a cloud dims what lies behind it; lit particles (RFC 0013) take the field's light already.
-   samples: width x height x 2 floats, in occlusion_cascades[0].samples' order: the extinction a world unit (0: clear)
-   and the medium's top (a world height: a ray piece that starts higher, on a roof, passes over it). width and height
-   must be occlusion_cascades[0]'s, or a present draws without the media. */
+/* RFC 0039 (since 0.48.0): partly opaque media in the radiance cascades' field, such as dust, smoke, steam or fog.
+   Light that crosses a texel keeps exp(-extinction x distance) of itself, whatever the medium's own brightness, so a
+   cloud dims what lies behind it; lit particles (RFC 0013) take the field's light already. samples: width x height x
+   2 floats, in occlusion_cascades[0].samples' order: the extinction a world unit (0: clear) and the medium's top (a
+   world height: a ray piece that starts higher, on a roof, passes over it). width and height must be
+   occlusion_cascades[0]'s, or a present draws without the media. Set the media before a prewarm and it makes their
+   texture. Needs this release's radiance-cascade shaders: with older ones a present that runs the cascades with media
+   set fails with BTBH_GPU_INVALID_ARGUMENT, naming the trace shader (SPIR-V; Metal libraries aren't checked). Cost:
+   about 40 microseconds of GPU time at 64 x 64 texels, tier HIGH (RTX 3070 Ti). */
 typedef struct BTBHGPUSceneRadianceCascadesMedia {
     uint32_t width;
     uint32_t height;
@@ -6250,7 +6253,8 @@ BTBHGPUResult btbh_gpu_window_scene_set_radiance_cascades_media(
     const BTBHGPUSceneRadianceCascadesMedia *media,
     BTBHGPUSceneReport *report
 );
-#define BTBH_GPU_SCENE_HAS_RC_MEDIA_TRIAL 1
+/* Defined when the media call and its struct exist (since 0.48.0). */
+#define BTBH_GPU_SCENE_HAS_RC_MEDIA 1
 
 /* Defined when btbh_gpu_window_scene_set_cel_look, btbh_gpu_scene_cel_look_defaults, BTBHGPUSceneCelLook, the
    BTBH_GPU_SCENE_CEL_* bits, BTBH_GPU_SCENE_BATCH_NO_CEL and BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS exist (RFC 0036
