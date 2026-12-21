@@ -852,7 +852,7 @@ int main(void)
         /* RFC 0010: the trace's and the finish's last texture is the sources' tops. */
         !require_text(
             BTBH_PRODUCTION_HRC_TRACE_REFLECTION_PATH,
-            "\"samplers\": 4"
+            "\"samplers\": 5"
         ) ||
         !require_text(
             BTBH_PRODUCTION_HRC_MERGE_UP_REFLECTION_PATH,
@@ -872,7 +872,7 @@ int main(void)
         ) ||
         !require_text(
             BTBH_PRODUCTION_HRC_FINISH_REFLECTION_PATH,
-            "\"samplers\": 5"
+            "\"samplers\": 6"
         ) ||
         !require_text(
             BTBH_PRODUCTION_HRC_BLUR_REFLECTION_PATH,
