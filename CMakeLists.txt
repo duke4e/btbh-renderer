@@ -3212,6 +3212,37 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(NAME btbh_gpu_rc_media_smoke COMMAND btbh_gpu_rc_media_smoke)
         set_tests_properties(btbh_gpu_rc_media_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
+        # 0.49.1: FSR 3 behind a moving body against the same moment held still; also each scene's error with a set of
+        # shaders (measure).
+        add_executable(btbh_gpu_fsr3_motion_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_fsr3_motion_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_fsr3_motion_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_fsr3_motion_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+        )
+        target_link_libraries(
+            btbh_gpu_fsr3_motion_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_fsr3_motion_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_fsr3_motion_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_fsr3_motion_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_fsr3_motion_smoke COMMAND btbh_gpu_fsr3_motion_smoke)
+        set_tests_properties(btbh_gpu_fsr3_motion_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
         # RFC 0012 (0.11.0): lifted batches against meshes lifted on the CPU, through every pass that draws them; the
         # lift with a world-detail table; the refusals; prewarm; and the queued custom-mesh updates (hidden windows).
         # RFC 0013 (0.11.0): lit particles against CPU references (the sun with its shadow, the wrap, the transmission,

@@ -12,7 +12,7 @@ native D3D12 or Vulkan command lists, which SDL GPU does not expose, so only its
 - `ffx/`: `Kits/FidelityFX/api/internal/gpu/ffx_*.h` (core HLSL helpers), byte for byte.
 - `spd/ffx_spd.h`: `Kits/FidelityFX/upscalers/fsr3/include/gpu/spd/ffx_spd.h`, byte for byte.
 - `fsr3upscaler/`: `Kits/FidelityFX/upscalers/fsr3/include/gpu/fsr3upscaler/*.h` except the callbacks file,
-  byte for byte apart from three include paths:
+  byte for byte apart from one constant (Changes, below) and three include paths:
   - `ffx_fsr3upscaler_luma_pyramid.h`, `ffx_fsr3upscaler_shading_change_pyramid.h`:
     `"spd/ffx_spd.h"` became `"../spd/ffx_spd.h"`;
   - `ffx_fsr3upscaler_rcas.h`: `"../../../../../api/internal/gpu/ffx_core.h"` became `"../ffx/ffx_core.h"`
@@ -32,6 +32,16 @@ native D3D12 or Vulkan command lists, which SDL GPU does not expose, so only its
 
 `python tools/fsr3/vendor_fsr3.py <FidelityFX-SDK checkout>` regenerates everything above from a checkout of
 the tag (the two debug/clear passes excepted).
+
+## Changes
+
+- `ffx_fsr3upscaler_prepare_reactivity.h`, `ComputeDisocclusions`: `Ksep` is 4.3e-07, AMD's 1.37e-05 divided by 32
+  (0.49.1). A pixel loses its history when what covered it a frame ago was nearer by more than `Ksep` x half the render
+  size's diagonal x the depth. AMD's value asks for 2 % of the distance at 2573 x 1447. From a high camera a car is less
+  than 1 % of the distance tall, so the street behind it kept the car's picture: ghost bumpers and a stippled shadow.
+  Measured by `btbh_gpu_fsr3_motion_smoke measure`, a car as large as Be The Bullet Hell v2's at 3840 x 2160: the error
+  behind it falls from 9.4 levels to 3.8 (rms), what is away from it stays (1.95). Pans, a held camera and a low camera
+  moving or turning change by 0.2 % at most away from the car.
 
 ## Debugging
 

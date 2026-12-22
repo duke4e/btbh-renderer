@@ -741,6 +741,10 @@ and Tyrian3D, once, before the prewarm:
 The light gets a little sharper, so compare your own scenes. Without the call every frame is 0.48.0's to the byte, and
 CHIMERA and v1 need only a rebuild. Ship the new shader set: beside older shaders LOW keeps the old filter.
 
+In 0.49.1 (`v0.49.1`, 2026-12-22; one compiled shader file changes, no API change): FSR 3 no longer leaves ghosts and a
+stippled shadow behind a low moving body under a high camera (v2's cars). Nothing to call; ship the new shader set. Every
+game with FSR 3 gets it. Without FSR 3 no pixel changes.
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025 phase 2, draft),

@@ -53,7 +53,7 @@ FfxFloat32 ComputeDisocclusions(FfxFloat32x2 fUv, FfxFloat32x2 fMotionVector, Ff
                     const FfxFloat32 fHalfViewportWidth = length(FfxFloat32x2(RenderSize()) * 0.5f);
                     const FfxFloat32 fDepthThreshold    = ffxMax(fCurrentDepthViewSpace, fPrevNearestDepthViewSpace);
 
-                    const FfxFloat32 Ksep = 1.37e-05f;
+                    const FfxFloat32 Ksep = 4.3e-07f; // Be The Bullet Hell: AMD's 1.37e-05f / 32 (fsr3/README.md)
                     const FfxFloat32 fRequiredDepthSeparation = Ksep * fHalfViewportWidth * fDepthThreshold;
 
                     fDisocclusion += ffxSaturate(FfxFloat32(fRequiredDepthSeparation / fDepthDifference)) * fWeight;

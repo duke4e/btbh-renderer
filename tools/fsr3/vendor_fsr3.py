@@ -4,7 +4,7 @@ from a checkout of AMD's FidelityFX SDK (tag v2.0.0: FSR upscaler 3.1.5).
 
     python tools/fsr3/vendor_fsr3.py <FidelityFX-SDK checkout>
 
-Upstream headers are copied byte for byte except three include paths; the SDL GPU binding layer and the
+Upstream headers are copied byte for byte except three include paths and one constant (HEADER_PATCHES); the SDL GPU binding layer and the
 pass entry points are generated. See shaders/gpu/fsr3/README.md.
 """
 import os
@@ -16,10 +16,14 @@ RENDERER = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 SHADERS = os.path.join(RENDERER, "shaders", "gpu")
 DEST = os.path.join(SHADERS, "fsr3")
 
-INCLUDE_PATCHES = {
+HEADER_PATCHES = {
     "ffx_fsr3upscaler_luma_pyramid.h": [('#include "spd/ffx_spd.h"', '#include "../spd/ffx_spd.h"')],
     "ffx_fsr3upscaler_shading_change_pyramid.h": [('#include "spd/ffx_spd.h"', '#include "../spd/ffx_spd.h"')],
     "ffx_fsr3upscaler_rcas.h": [('#include "../../../../../api/internal/gpu/ffx_core.h"', '#include "../ffx/ffx_core.h"')],
+    # How far behind what covered it a surface must lie to count as uncovered: see the README's Changes.
+    "ffx_fsr3upscaler_prepare_reactivity.h": [(
+        "const FfxFloat32 Ksep = 1.37e-05f;",
+        "const FfxFloat32 Ksep = 4.3e-07f; // Be The Bullet Hell: AMD's 1.37e-05f / 32 (fsr3/README.md)")],
 }
 
 # Storage formats of the read-write textures, as btbh_gpu_fsr3.c creates them.
@@ -118,9 +122,9 @@ def copy_upstream(sdk):
     for source, destination in copies:
         os.makedirs(os.path.dirname(destination), exist_ok=True)
         data = open(source, "rb").read()
-        for old, new in INCLUDE_PATCHES.get(os.path.basename(source), []):
+        for old, new in HEADER_PATCHES.get(os.path.basename(source), []):
             if data.count(old.encode()) != 1:
-                sys.exit(f"include to patch not found once in {source}: {old}")
+                sys.exit(f"text to patch not found once in {source}: {old}")
             data = data.replace(old.encode(), new.encode())
         open(destination, "wb").write(data)
     shutil.copyfile(os.path.join(sdk, "docs", "license.md"), os.path.join(DEST, "LICENSE.md"))

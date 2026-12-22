@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.49.1] — 2026-12-22
+
+0.49.1: no ghosts behind a moving body under FSR 3, asked for by Be The Bullet Hell v2. One of the 214 compiled shader
+files changes (`production_fsr3_prepare_reactivity.comp`); no API change. @GATE@
+
+- **FSR 3 keeps less history on ground a low body has just left.** AMD's test for a newly uncovered pixel asks for a gap
+  of about 2 % of the distance at 4K; a car under a high camera is less than 1 % tall, so the street behind it kept the
+  car's picture (ghost bumpers, a stippled shadow). The threshold is now 1/32 of AMD's (`shaders/gpu/fsr3/README.md`).
+  Behind a car of v2's size at 3840 x 2160 the error against the held picture falls from 9.4 levels to 3.8 (rms).
+- Every game with FSR 3 draws this without asking; without FSR 3 no pixel changes. To compare, put 0.49.0's file of that
+  shader in the shader folder.
+- `btbh_gpu_fsr3_motion_smoke`: the check, and a `measure` mode that prints each scene's error with a set of shaders.
+
 ## [0.49.0] — 2026-12-21
 
 0.49.0: a faster reconstruction of the radiance cascades' light, as an option (RFC 0040). One of the 214 compiled shader
