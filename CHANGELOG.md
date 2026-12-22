@@ -9,7 +9,8 @@ All notable changes to this project are documented here. The format follows
 ## [0.49.1] — 2026-12-22
 
 0.49.1: no ghosts behind a moving body under FSR 3, asked for by Be The Bullet Hell v2. One of the 214 compiled shader
-files changes (`production_fsr3_prepare_reactivity.comp`); no API change. @GATE@
+files changes (`production_fsr3_prepare_reactivity.comp`); no API change. The renderer's check on the candidate
+`1cfcf6593` (`check.ps1`, Windows, Vulkan, RTX 3070 Ti): 105/105, 214 shaders. Not run on a Mac, nor in a game.
 
 - **FSR 3 keeps less history on ground a low body has just left.** AMD's test for a newly uncovered pixel asks for a gap
   of about 2 % of the distance at 4K; a car under a high camera is less than 1 % tall, so the street behind it kept the
