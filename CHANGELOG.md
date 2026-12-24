@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.49.2] — 2026-12-24
+
+0.49.2: no rows of dots along a moving body's shadow under FSR 3, asked for by Be The Bullet Hell v2. Two of the 214
+compiled shader files change (`production_fsr3_prepare_reactivity.comp`, `production_fsr3_shading_change_pyramid.comp`);
+no API change.
+
+- **FSR 3 keeps less history near something that moves.** A shadow has no motion vector, so the upscaler kept lit and
+  shadowed street side by side along its edges for some frames. Pixels within 16 to 24 render pixels of a motion other
+  than their own now hold their history closer to what is around them (`shaders/gpu/fsr3/README.md`).
+- In v2's own capture (3840 x 2160, FSR 3 at 67 %) a prototype of this, with v2's build of 0.47.1, brings the roughness
+  in the car's shadow from 8.1 to 5.5 (native 5.6); flicker away from the cars goes from 0.541 to 0.550 levels.
+- Known: a shadow that falls further from its body than that keeps the dots, and a still detail right beside a moving
+  body is a little less steady. It costs about 0.1 ms at 3840 x 2160 (RTX 3070 Ti).
+- Every game with FSR 3 draws this without asking; without FSR 3, or with nothing moving, no pixel changes.
+- `btbh_gpu_fsr3_motion_smoke` also checks a slow car's shadow at 3840 x 2160, and measures two more scenes.
 - `tools/gpu_fault_layer`: a Vulkan layer that says what the GPU was doing when a game lost its device: the faulting
   address, what lay there, and the draws in flight with their shaders and buffers. Loaded by environment variables, so the
   game needs no rebuild (its README). Nothing in the renderer changes. Tried on three smokes with test reports; no real

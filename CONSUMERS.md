@@ -745,6 +745,10 @@ In 0.49.1 (`v0.49.1`, 2026-12-22; one compiled shader file changes, no API chang
 stippled shadow behind a low moving body under a high camera (v2's cars). Nothing to call; ship the new shader set. Every
 game with FSR 3 gets it. Without FSR 3 no pixel changes.
 
+In 0.49.2 (`v0.49.2`, 2026-12-24; two compiled shader files change, no API change): FSR 3 no longer draws rows of dots
+along a moving body's shadow. Nothing to call, and the game hands over nothing new; ship the new shader set with the new
+library. Every game with FSR 3 gets it. Without FSR 3 no pixel changes.
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025 phase 2, draft),

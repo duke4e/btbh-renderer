@@ -246,6 +246,28 @@ FfxFloat32 ComputeShadingChange(FfxFloat32x2 fUv)
     return fShadingChange;
 }
 
+// Be The Bullet Hell: 1 where something within 16 to 24 pixels moves otherwise than this pixel, by the motion in the
+// shading change pyramid's mip 3: such a pixel may lie in its shadow, whose motion no vector tells (fsr3/README.md)
+FfxFloat32 ComputeNearbyMotion(FfxFloat32x2 fUv, FfxFloat32 fVelocity)
+{
+    const FfxFloat32x2 fStep    = 16.0f / FfxFloat32x2(RenderSize());
+    FfxFloat32x2       fExtents = fVelocity.xx;
+    FFX_UNROLL
+    for (FfxInt32 y = -1; y <= 1; y++)
+    {
+        FFX_UNROLL
+        for (FfxInt32 x = -1; x <= 1; x++)
+        {
+            const FfxFloat32x2 fTapUv = ClampUv(fUv + FfxFloat32x2(x, y) * fStep, ShadingChangeRenderSize(), GetSPDMipDimensions(0));
+            const FfxFloat32x2 fTap   = SampleSPDMipLevel(fTapUv, 3);
+            fExtents                  = FfxFloat32x2(ffxMax(fExtents.x, fTap.x), ffxMin(fExtents.y, fTap.y));
+        }
+    }
+    // Parallax alone sets neighbours of a moving view a little apart
+    const FfxFloat32 fDifference = ffxMax(fExtents.x - fVelocity, fVelocity - fExtents.y);
+    return ffxSaturate((fDifference - 0.2f - 0.25f * fExtents.x) * 2.0f);
+}
+
 void PrepareReactivity(FfxInt32x2 iPxPos)
 {
     const FfxFloat32x2 fUv = (iPxPos + 0.5f) / RenderSize();
@@ -263,7 +285,7 @@ void PrepareReactivity(FfxInt32x2 iPxPos)
 
     const FfxFloat32 fMotionDivergence = ComputeMotionDivergence(fUv, fMotionVector, fDilatedDepth);
     const FfxFloat32 fDilatedTransparencyAndComposition = DilateTransparencyAndCompositionMasks(iPxPos, fUv);
-    const FfxFloat32 fFinalReactiveness = ffxMax(fMotionDivergence, fDilatedTransparencyAndComposition);
+    const FfxFloat32 fFinalReactiveness = ffxMax(ComputeNearbyMotion(fUv, f4KVelocity), ffxMax(fMotionDivergence, fDilatedTransparencyAndComposition));
 
     const FfxFloat32 fAccumulation = UpdateAccumulation(iPxPos, fUv, fMotionVector, fDisocclusion, fShadingChange);
 

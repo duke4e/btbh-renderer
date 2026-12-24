@@ -191,7 +191,8 @@ FfxFloat32x4 SpdLoadSourceImage(FfxFloat32x2 iPxPos, FfxUInt32 slice)
     FfxFloat32x4 fOutput    = FfxFloat32x4(0.0f, 0.0f, 0.0f, 0.0f);
     fOutput[DIFFERENCE]     = fScaledAndSignedLumaDiff;
     fOutput[SIGN_SUM]       = (fScaledAndSignedLumaDiff != 0.0f) ? sign(fScaledAndSignedLumaDiff) : 0.0f;
-    fOutput[MIP0_INDICATOR] = 1.0f;
+    // Be The Bullet Hell: the fastest and the slowest motion, for mips 3 to 5 (fsr3/README.md)
+    fOutput.zw              = Get4KVelocity(fDilatedMotionVector).xx;
 
     return fOutput;
 }
@@ -203,14 +204,16 @@ FfxFloat32x4 SpdLoad(FfxInt32x2 tex, FfxUInt32 slice)
 
 FfxFloat32x4 SpdReduce4(FfxFloat32x4 v0, FfxFloat32x4 v1, FfxFloat32x4 v2, FfxFloat32x4 v3)
 {
-    return (v0 + v1 + v2 + v3) * 0.25f;
+    return FfxFloat32x4((v0.xy + v1.xy + v2.xy + v3.xy) * 0.25f,
+                        ffxMax(ffxMax(v0.z, v1.z), ffxMax(v2.z, v3.z)),
+                        ffxMin(ffxMin(v0.w, v1.w), ffxMin(v2.w, v3.w)));
 }
 
 void SpdStore(FfxInt32x2 pix, FfxFloat32x4 outValue, FfxUInt32 index, FfxUInt32 slice)
 {
     if (index >= iShadingChangeMipStart)
     {
-        StorePyramid(pix, outValue.xy, index);
+        StorePyramid(pix, index < 3 ? outValue.xy : outValue.zw, index);
     }
 }
 

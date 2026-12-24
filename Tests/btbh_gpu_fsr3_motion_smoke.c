@@ -6,6 +6,8 @@
  *   At 1920 x 1080 the ground behind the car stays within GROUND_LEVELS (rms) of the held picture at two speeds: with
  *   AMD's own disocclusion threshold it was 8.4 and 11.4 levels off (ghosts of the car, a stippled shadow). And a held
  *   camera and a pan stay within REST_LEVELS away from the car, so that a lower threshold drops no history there.
+ *   At 3840 x 2160 a slow car's shadow stays within SHADOW_LEVELS (0.49.2): its map steps a texel every few frames, and
+ *   FSR 3 kept lit and shadowed street side by side along its edges (rows of dots, 4.1 levels).
  * btbh_gpu_fsr3_motion_smoke measure <shader directory> <directory or -> [<height> [<render scale> [<scenes>]]]
  *   Every scene's error with a set of shaders, printed; the pictures raw into the directory.
  *
@@ -330,6 +332,8 @@ static const SceneCase scene_cases[] = {
     {"low-forward", 0.037f, 0.05f, 0.0f, true, true, 0.0f},
     {"low-aside", 0.0f, 0.0f, 0.02f, true, true, 0.0f},
     {"low-turn", 0.037f, 0.02f, 0.0f, true, true, 0.01f},
+    {"car-crawl", 0.0055f, 0.0f, 0.0f, true, false, 0.0f},
+    {"follow", 0.037f, 0.037f, 0.0f, true, false, 0.0f},
 };
 #define SCENE_COUNT ((uint32_t)(sizeof(scene_cases) / sizeof(scene_cases[0])))
 #define MOVING_FRAMES 40u
@@ -656,6 +660,7 @@ static void write_raw(const char *directory, const char *scene, const char *kind
 
 #define GROUND_LEVELS 6.5
 #define REST_LEVELS 5.0
+#define SHADOW_LEVELS 3.7
 
 static int check(BTBHGPUDevice *device) {
     static const char *const names[] = {"car", "car-fast", "pan", "still"};
@@ -689,6 +694,27 @@ static int check(BTBHGPUDevice *device) {
         ++checked;
     }
     assert(checked == 4u);
+    close_window(&smoke);
+    smoke = open_window(device, 2160u, 0.67f);
+    for (uint32_t index = 0u; index < SCENE_COUNT; ++index) {
+        const SceneCase *scene = &scene_cases[index];
+        if (strcmp(scene->name, "car-slow") != 0) {
+            continue;
+        }
+        uint8_t *moving = moving_picture(&smoke, scene);
+        assert(moving != NULL);
+        uint8_t *held = held_picture(&smoke, scene);
+        uint8_t *regions = street_regions(&smoke, scene);
+        const double ground = region_error(&smoke, moving, held, regions, 1u).rmse;
+        printf("%-9s in its shadow %.2f levels (3840 x 2160)\n", scene->name, ground);
+        fflush(stdout);
+        assert(ground < SHADOW_LEVELS);
+        free(regions);
+        free(held);
+        free(moving);
+        ++checked;
+    }
+    assert(checked == 5u);
     close_window(&smoke);
     return 0;
 }

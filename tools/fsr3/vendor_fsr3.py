@@ -4,8 +4,8 @@ from a checkout of AMD's FidelityFX SDK (tag v2.0.0: FSR upscaler 3.1.5).
 
     python tools/fsr3/vendor_fsr3.py <FidelityFX-SDK checkout>
 
-Upstream headers are copied byte for byte except three include paths and one constant (HEADER_PATCHES); the SDL GPU binding layer and the
-pass entry points are generated. See shaders/gpu/fsr3/README.md.
+Upstream headers are copied byte for byte except three include paths and the renderer's changes (HEADER_PATCHES); the SDL
+GPU binding layer and the pass entry points are generated. See shaders/gpu/fsr3/README.md.
 """
 import os
 import re
@@ -18,12 +18,50 @@ DEST = os.path.join(SHADERS, "fsr3")
 
 HEADER_PATCHES = {
     "ffx_fsr3upscaler_luma_pyramid.h": [('#include "spd/ffx_spd.h"', '#include "../spd/ffx_spd.h"')],
-    "ffx_fsr3upscaler_shading_change_pyramid.h": [('#include "spd/ffx_spd.h"', '#include "../spd/ffx_spd.h"')],
+    # The pyramid's mips 3 to 5, which AMD's passes leave unread, hold how fast their pixels move (the README's Changes).
+    "ffx_fsr3upscaler_shading_change_pyramid.h": [
+        ('#include "spd/ffx_spd.h"', '#include "../spd/ffx_spd.h"'),
+        ("    fOutput[MIP0_INDICATOR] = 1.0f;\n",
+         "    // Be The Bullet Hell: the fastest and the slowest motion, for mips 3 to 5 (fsr3/README.md)\n"
+         "    fOutput.zw              = Get4KVelocity(fDilatedMotionVector).xx;\n"),
+        ("    return (v0 + v1 + v2 + v3) * 0.25f;\n}\n\nvoid SpdStore(",
+         "    return FfxFloat32x4((v0.xy + v1.xy + v2.xy + v3.xy) * 0.25f,\n"
+         "                        ffxMax(ffxMax(v0.z, v1.z), ffxMax(v2.z, v3.z)),\n"
+         "                        ffxMin(ffxMin(v0.w, v1.w), ffxMin(v2.w, v3.w)));\n}\n\nvoid SpdStore("),
+        ("StorePyramid(pix, outValue.xy, index);", "StorePyramid(pix, index < 3 ? outValue.xy : outValue.zw, index);"),
+    ],
     "ffx_fsr3upscaler_rcas.h": [('#include "../../../../../api/internal/gpu/ffx_core.h"', '#include "../ffx/ffx_core.h"')],
-    # How far behind what covered it a surface must lie to count as uncovered: see the README's Changes.
+    # How far behind what covered it a surface must lie to count as uncovered, and the pixels near something that moves:
+    # see the README's Changes.
     "ffx_fsr3upscaler_prepare_reactivity.h": [(
         "const FfxFloat32 Ksep = 1.37e-05f;",
-        "const FfxFloat32 Ksep = 4.3e-07f; // Be The Bullet Hell: AMD's 1.37e-05f / 32 (fsr3/README.md)")],
+        "const FfxFloat32 Ksep = 4.3e-07f; // Be The Bullet Hell: AMD's 1.37e-05f / 32 (fsr3/README.md)"),
+        ("void PrepareReactivity(FfxInt32x2 iPxPos)\n",
+         "// Be The Bullet Hell: 1 where something within 16 to 24 pixels moves otherwise than this pixel, by the motion in the\n"
+         "// shading change pyramid's mip 3: such a pixel may lie in its shadow, whose motion no vector tells (fsr3/README.md)\n"
+         "FfxFloat32 ComputeNearbyMotion(FfxFloat32x2 fUv, FfxFloat32 fVelocity)\n"
+         "{\n"
+         "    const FfxFloat32x2 fStep    = 16.0f / FfxFloat32x2(RenderSize());\n"
+         "    FfxFloat32x2       fExtents = fVelocity.xx;\n"
+         "    FFX_UNROLL\n"
+         "    for (FfxInt32 y = -1; y <= 1; y++)\n"
+         "    {\n"
+         "        FFX_UNROLL\n"
+         "        for (FfxInt32 x = -1; x <= 1; x++)\n"
+         "        {\n"
+         "            const FfxFloat32x2 fTapUv = ClampUv(fUv + FfxFloat32x2(x, y) * fStep, ShadingChangeRenderSize(), GetSPDMipDimensions(0));\n"
+         "            const FfxFloat32x2 fTap   = SampleSPDMipLevel(fTapUv, 3);\n"
+         "            fExtents                  = FfxFloat32x2(ffxMax(fExtents.x, fTap.x), ffxMin(fExtents.y, fTap.y));\n"
+         "        }\n"
+         "    }\n"
+         "    // Parallax alone sets neighbours of a moving view a little apart\n"
+         "    const FfxFloat32 fDifference = ffxMax(fExtents.x - fVelocity, fVelocity - fExtents.y);\n"
+         "    return ffxSaturate((fDifference - 0.2f - 0.25f * fExtents.x) * 2.0f);\n"
+         "}\n"
+         "\nvoid PrepareReactivity(FfxInt32x2 iPxPos)\n"),
+        ("ffxMax(fMotionDivergence, fDilatedTransparencyAndComposition);",
+         "ffxMax(ComputeNearbyMotion(fUv, f4KVelocity), ffxMax(fMotionDivergence, fDilatedTransparencyAndComposition));"),
+    ],
 }
 
 # Storage formats of the read-write textures, as btbh_gpu_fsr3.c creates them.
@@ -84,7 +122,8 @@ PASSES = [
     ("prepare_reactivity",
      "combines the reactive mask, disocclusion and shading change, and updates the accumulation and new locks",
      ["RECONSTRUCTED_PREV_NEAREST_DEPTH", "DILATED_MOTION_VECTORS", "DILATED_DEPTH", "REACTIVE_MASK",
-      "TRANSPARENCY_AND_COMPOSITION_MASK", "ACCUMULATION", "SHADING_CHANGE", "CURRENT_LUMA", "INPUT_EXPOSURE"],
+      "TRANSPARENCY_AND_COMPOSITION_MASK", "ACCUMULATION", "SHADING_CHANGE", "CURRENT_LUMA", "INPUT_EXPOSURE",
+      "SPD_MIPS"],
      ["DILATED_REACTIVE_MASKS", "NEW_LOCKS", "ACCUMULATION"],
      ["FSR3UPSCALER"], ["ffx_fsr3upscaler_prepare_reactivity.h"], (8, 8),
      "void main(int2 iDispatchThreadId : SV_DispatchThreadID)\n{\n    PrepareReactivity(iDispatchThreadId);\n}"),
@@ -122,7 +161,9 @@ def copy_upstream(sdk):
     for source, destination in copies:
         os.makedirs(os.path.dirname(destination), exist_ok=True)
         data = open(source, "rb").read()
+        newline = "\r\n" if b"\r\n" in data else "\n"
         for old, new in HEADER_PATCHES.get(os.path.basename(source), []):
+            old, new = old.replace("\n", newline), new.replace("\n", newline)
             if data.count(old.encode()) != 1:
                 sys.exit(f"text to patch not found once in {source}: {old}")
             data = data.replace(old.encode(), new.encode())

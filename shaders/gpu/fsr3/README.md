@@ -12,7 +12,7 @@ native D3D12 or Vulkan command lists, which SDL GPU does not expose, so only its
 - `ffx/`: `Kits/FidelityFX/api/internal/gpu/ffx_*.h` (core HLSL helpers), byte for byte.
 - `spd/ffx_spd.h`: `Kits/FidelityFX/upscalers/fsr3/include/gpu/spd/ffx_spd.h`, byte for byte.
 - `fsr3upscaler/`: `Kits/FidelityFX/upscalers/fsr3/include/gpu/fsr3upscaler/*.h` except the callbacks file,
-  byte for byte apart from one constant (Changes, below) and three include paths:
+  byte for byte apart from the changes below (Changes) and three include paths:
   - `ffx_fsr3upscaler_luma_pyramid.h`, `ffx_fsr3upscaler_shading_change_pyramid.h`:
     `"spd/ffx_spd.h"` became `"../spd/ffx_spd.h"`;
   - `ffx_fsr3upscaler_rcas.h`: `"../../../../../api/internal/gpu/ffx_core.h"` became `"../ffx/ffx_core.h"`
@@ -42,6 +42,15 @@ the tag (the two debug/clear passes excepted).
   Measured by `btbh_gpu_fsr3_motion_smoke measure`, a car as large as Be The Bullet Hell v2's at 3840 x 2160: the error
   behind it falls from 9.4 levels to 3.8 (rms), what is away from it stays (1.95). Pans, a held camera and a low camera
   moving or turning change by 0.2 % at most away from the car.
+- `ffx_fsr3upscaler_shading_change_pyramid.h` and `ffx_fsr3upscaler_prepare_reactivity.h`, `ComputeNearbyMotion`: a pixel
+  within 16 to 24 render pixels of something that moves otherwise than itself counts as reactive (0.49.2). A shadow has no
+  motion vector, and it moves in steps of its map's texels. AMD's pass keeps a still street's history within three
+  standard deviations of the pixels around it, so lit and shadowed street stood side by side along a moving shadow's
+  edges for some frames, in rows of dots. Reactive pixels keep it within one, and their accumulation is not reset. The
+  motion comes from the pyramid's mips 3 to 5, which hold the fastest and the slowest motion below each texel in place of
+  AMD's luma differences (AMD's shading change reads mips 0 to 2). Narrowing it everywhere made a still city flicker 58 %
+  more; this makes it 2 % (Be The Bullet Hell v2 at 3840 x 2160). About 0.1 ms there (RTX 3070 Ti). A shadow further from
+  its caster than that keeps the dots.
 
 ## Debugging
 

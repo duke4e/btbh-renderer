@@ -46,7 +46,7 @@ static const BTBHGPUFSR3PipelineSpec btbh_gpu_fsr3_pipeline_specs[
     {"production_fsr3_luma_pyramid.comp", 2u, 4u, 2u, 256u, 1u},
     {"production_fsr3_shading_change_pyramid.comp", 4u, 7u, 2u, 256u, 1u},
     {"production_fsr3_shading_change.comp", 1u, 1u, 1u, 8u, 8u},
-    {"production_fsr3_prepare_reactivity.comp", 9u, 3u, 1u, 8u, 8u},
+    {"production_fsr3_prepare_reactivity.comp", 10u, 3u, 1u, 8u, 8u},
     {"production_fsr3_luma_instability.comp", 7u, 2u, 1u, 8u, 8u},
     {"production_fsr3_accumulate.comp", 8u, 3u, 1u, 8u, 8u},
     {"production_fsr3_debug_view.comp", 5u, 1u, 1u, 8u, 8u},
@@ -1055,15 +1055,16 @@ bool btbh_gpu_fsr3_encode(
             runtime->shading_change,
             current_luma,
             runtime->default_exposure,
+            runtime->spd_mips,
         };
-        const bool point[] = {true, false, false, false, false, false, false, false, true};
+        const bool point[] = {true, false, false, false, false, false, false, false, true, false};
         const BTBHGPUFSR3Storage storage[] = {
             {runtime->dilated_reactive_masks, 0u},
             {runtime->new_locks, 0u},
             {accumulation_write, 0u},
         };
         ok = btbh_gpu_fsr3_dispatch(command, runtime, BTBH_GPU_FSR3_PIPELINE_PREPARE_REACTIVITY,
-            "BTBH FSR3 Prepare Reactivity", textures, point, 9u, storage, 3u, source_x, source_y);
+            "BTBH FSR3 Prepare Reactivity", textures, point, 10u, storage, 3u, source_x, source_y);
     }
     ok = ok && btbh_gpu_fsr3_cost_step(
         command_slot, &command, BTBH_GPU_COST_STEP_FSR3_LUMA_INSTABILITY, runtime, &spd);
