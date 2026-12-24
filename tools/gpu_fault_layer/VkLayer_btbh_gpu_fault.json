@@ -1,0 +1,11 @@
+{
+    "file_format_version": "1.1.2",
+    "layer": {
+        "name": "VK_LAYER_BTBH_gpu_fault",
+        "type": "GLOBAL",
+        "library_path": ".\\VkLayer_btbh_gpu_fault.dll",
+        "api_version": "1.4.0",
+        "implementation_version": "1",
+        "description": "What the GPU was doing when the device was lost (Be The Bullet Hell renderer)"
+    }
+}

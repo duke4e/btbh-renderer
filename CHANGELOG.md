@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- `tools/gpu_fault_layer`: a Vulkan layer that says what the GPU was doing when a game lost its device: the faulting
+  address, what lay there, and the draws in flight with their shaders and buffers. Loaded by environment variables, so the
+  game needs no rebuild (its README). Nothing in the renderer changes. Tried on three smokes with test reports; no real
+  loss has gone through it yet.
+
 ## [0.49.1] — 2026-12-22
 
 0.49.1: no ghosts behind a moving body under FSR 3, asked for by Be The Bullet Hell v2. One of the 214 compiled shader
