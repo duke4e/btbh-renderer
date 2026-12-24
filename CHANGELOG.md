@@ -10,7 +10,8 @@ All notable changes to this project are documented here. The format follows
 
 0.49.2: no rows of dots along a moving body's shadow under FSR 3, asked for by Be The Bullet Hell v2. Two of the 214
 compiled shader files change (`production_fsr3_prepare_reactivity.comp`, `production_fsr3_shading_change_pyramid.comp`);
-no API change.
+no API change. The renderer's check on the candidate `931da6e8e` (`check.ps1`, Windows, Vulkan, RTX 3070 Ti): 105/105,
+214 shaders. Not run on a Mac, nor built into a game.
 
 - **FSR 3 keeps less history near something that moves.** A shadow has no motion vector, so the upscaler kept lit and
   shadowed street side by side along its edges for some frames. Pixels within 16 to 24 render pixels of a motion other
