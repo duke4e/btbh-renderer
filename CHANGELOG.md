@@ -9,7 +9,8 @@ All notable changes to this project are documented here. The format follows
 ## [0.50.0] — 2026-12-25
 
 0.50.0: wet ground that is dark and doesn't mirror the sky, as an option asked for by Be The Bullet Hell v2, whose
-soaked street threw a storm's light back white.
+soaked street threw a storm's light back white. The renderer's check on the candidate `6c74f7938` (`check.ps1`, Windows,
+Vulkan, RTX 3070 Ti): 105/105, 214 shaders. Not run on a Mac or a phone, nor built into a game.
 
 - **`btbh_gpu_window_scene_set_wet_ground`** (`BTBHGPUSceneWetGround`, `BTBH_GPU_SCENE_HAS_WET_GROUND`), on level faces of
   the GROUND and PAVING details:
