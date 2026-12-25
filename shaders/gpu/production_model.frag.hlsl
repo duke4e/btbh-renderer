@@ -441,14 +441,17 @@ cbuffer MaterialPBR : register(b0, space3)
     // night instead and z panes per render unit, 6 a lamp's lens, 7 the facade's weather: x, y, z are 0)
     float4 detail_parameters;
     // x surface wetness, 0 dry ... 1 soaked (apply_surface_wetness); y the lit windows' energy (the glass
-    // detail's panes, 0 by day); z the rain, 0 dry ... 1 a downpour (btbh_rain_ripples); w reserved
+    // detail's panes, 0 by day); z the rain, 0 dry ... 1 a downpour (btbh_rain_ripples); w the mirror's limit on level
+    // ground (btbh_mirror_keep, since 0.50.0; 0 none)
     float4 surface_wetness;
     // Cloud shadows (btbh_cloud_light): xy the cloud layer's drift (render units), z its noise cells per render
     // unit, w the share of the sun a cloud's shadow takes (0 none); cloud_shape x the sky's share under clouds,
-    // y their edges' width, z the layer's height (render units), w reserved
+    // y their edges' width, z the layer's height (render units), w the level ground's darkening (apply_surface_wetness,
+    // since 0.50.0; 0 none)
     float4 cloud_controls;
     float4 cloud_shape;
-    // x the street lamps in use (evaluate_lamps), y their core radius (render units); zw reserved
+    // x the street lamps in use (evaluate_lamps), y their core radius (render units), z the height fade's phase, w the
+    // puddles' darkening (apply_surface_wetness, since 0.50.0; 0 none)
     float4 lamp_controls;
     // xyz a lamp, w the distance its light ends at
     float4 lamp_position_reach[BTBH_MAX_LAMPS];
@@ -1327,6 +1330,24 @@ float geometry_ggx(
     return 0.5f / max(denominator, 0.000001f);
 }
 
+// BTBHGPUSceneWetGround.mirror_limit (since 0.50.0): the limit on this pixel, 0 without one (apply_surface_wetness sets
+// it on the level faces of the ground and paving details).
+static float btbh_mirror_limit = 0.0f;
+
+// What a mirrored light keeps under the limit L: M L W / (L W + M), M its mirror and W what a matt white surface would
+// show of the same light, so it stays below a matt surface of albedo L and has no flat top with an edge round it. 1
+// without a limit. For the sky, the sun and the fill; the lamps, the spot and the cascades' light aren't limited.
+float btbh_mirror_keep(float3 mirror, float3 matt_white)
+{
+    if (btbh_mirror_limit <= 0.0f)
+    {
+        return 1.0f;
+    }
+    const float3 luma = float3(0.2126f, 0.7152f, 0.0722f);
+    const float most = btbh_mirror_limit * dot(matt_white, luma);
+    return most / max(most + dot(mirror, luma), 0.0000001f);
+}
+
 float3 evaluate_directional_light(
     float3 light_direction,
     float light_energy,
@@ -1337,7 +1358,8 @@ float3 evaluate_directional_light(
     float roughness,
     float metalness,
     float3 f0,
-    float visibility
+    float visibility,
+    bool limit_mirror
 )
 {
     if (light_energy <= 0.0f)
@@ -1395,7 +1417,11 @@ float3 evaluate_directional_light(
         normal_dot_light *
         distribution *
         fresnel *
-        geometry * legacy_default_light_specular;
+        geometry * legacy_default_light_specular *
+        (limit_mirror ? btbh_mirror_keep(
+            normal_dot_light * distribution * fresnel * geometry * legacy_default_light_specular,
+            normal_dot_light * inverse_pi
+        ) : 1.0f);
     return
         (diffuse + specular) *
         light_color *
@@ -1515,7 +1541,8 @@ float3 evaluate_spot_light(
         roughness,
         metalness,
         f0,
-        visibility
+        visibility,
+        false
     );
 #endif
 }
@@ -1597,7 +1624,8 @@ float3 evaluate_lamps(
             roughness,
             metalness,
             f0,
-            falloff
+            falloff,
+            false
         );
     }
     return lighting;
@@ -3297,7 +3325,11 @@ float apply_surface_wetness(
     // (RFC 0022 phase 2: the lean tier takes it too, since 0.25.0.)
     const float wetness = saturate(surface_wetness.x);
     const uint pattern = (uint)(detail_parameters.w + 0.5f);
-    if (wetness <= 0.0f || (pattern != 1u && pattern != 3u && pattern != 4u && pattern != 7u))
+    // (0.50.0: BTBHGPUSceneWetGround's darkening and mirror limit hold on level ground however wet it is.)
+    const bool ground = (pattern == 1u || pattern == 4u) &&
+        (wetness > 0.0f || surface_wetness.w > 0.0f || cloud_shape.w > 0.0f || lamp_controls.w > 0.0f);
+    const bool wall = wetness > 0.0f && (pattern == 3u || pattern == 7u);
+    if (!ground && !wall)
     {
         return roughness;
     }
@@ -3305,7 +3337,7 @@ float apply_surface_wetness(
     const float3 face = cross(btbh_position_dx, btbh_position_dy);
     const float face_area = length(face);
     const float level = face_area > 0.0f ? abs(face.y) / face_area : 0.0f;
-    if (pattern == 3u || pattern == 7u)
+    if (wall)
     {
         // Walls darken a little and turn semi-gloss, the steep faces most.
         const float wall_wet = wetness * 0.5f * (1.0f - level);
@@ -3323,6 +3355,12 @@ float apply_surface_wetness(
     );
     const float wet = wetness * up * lerp(0.6f, 1.0f, puddle);
     albedo.rgb *= lerp(1.0f, 0.7f, wet);
+    // 0.50.0: the ground's own darkening, then the puddles' on top of it; neither changes the gloss. The dark water has a
+    // narrower edge than the gloss: over the gloss's own it reads as a cloud's shadow.
+    const float water = smoothstep(0.5f, 0.75f, puddle);
+    albedo.rgb *= (1.0f - up * cloud_shape.w) * (1.0f - up * water * lamp_controls.w);
+    // (The limit eases in from the slope the wet starts at: at up 0 it is as good as none.)
+    btbh_mirror_limit = surface_wetness.w > 0.0f && up > 0.0f ? surface_wetness.w / (up * up) : 0.0f;
 #if BTBH_CEL
     btbh_cel_wet = wet;
 #endif
@@ -3831,6 +3869,7 @@ FragmentOutput btbh_cel_shade(
         ambient_diffuse_lighting,
         ambient_specular_lighting
     );
+    ambient_specular_lighting *= btbh_mirror_keep(ambient_specular_lighting, irradiance);
 #if BTBH_DIRECTIONAL_SHADOWS
     const float spot_shadow_visibility = spot_visibility(input.world_position, normal);
     const float spot_occluder = spot_occluder_share(input.world_position, spot_shadow_visibility);
@@ -3897,6 +3936,11 @@ FragmentOutput btbh_cel_shade(
         sun_specular,
         sun_position
     );
+    // (0.50.0, BTBHGPUSceneWetGround.mirror_limit: against the light the band leaves a matt white surface.)
+    sun_specular *= btbh_mirror_keep(
+        sun_specular,
+        directional_color.rgb * (directional_direction_energy.w * inverse_pi * sun_position)
+    );
     float3 fill_diffuse;
     float3 fill_specular;
     float fill_position;
@@ -3921,6 +3965,10 @@ FragmentOutput btbh_cel_shade(
         fill_diffuse,
         fill_specular,
         fill_position
+    );
+    fill_specular *= btbh_mirror_keep(
+        fill_specular,
+        secondary_directional_color.rgb * (secondary_directional_direction_energy.w * inverse_pi * fill_position)
     );
     // SHADOW_TINT: the diffuse light toward the tint in the sun's darkest band.
     const float3 tint = (flags & btbh_cel_shadow_tint) != 0u ? lerp(cel_tint.xyz, 1.0f, sun_position) : 1.0f;
@@ -4668,7 +4716,8 @@ FragmentOutput shade_fragment(FragmentInput input)
         roughness,
         metalness,
         f0,
-        1.0f
+        1.0f,
+        true
     );
     const float3 fill_lighting = evaluate_directional_light(
         secondary_directional_direction_energy.xyz,
@@ -4684,10 +4733,11 @@ FragmentOutput shade_fragment(FragmentInput input)
         secondary_directional_visibility(
             input.world_position,
             normal
-        )
+        ),
 #else
-        1.0f
+        1.0f,
 #endif
+        true
     );
 #endif
     const float normal_dot_view =
@@ -4759,6 +4809,7 @@ FragmentOutput shade_fragment(FragmentInput input)
         ambient_diffuse_lighting,
         ambient_specular_lighting
     );
+    ambient_specular_lighting *= btbh_mirror_keep(ambient_specular_lighting, irradiance);
 #if BTBH_DIRECTIONAL_SHADOWS
     const float spot_shadow_visibility =
         spot_visibility(input.world_position, normal);
@@ -4832,10 +4883,11 @@ FragmentOutput shade_fragment(FragmentInput input)
         metalness,
         f0,
 #if BTBH_DIRECTIONAL_SHADOWS
-        sun_visibility * btbh_cloud_light(input.world_position)
+        sun_visibility * btbh_cloud_light(input.world_position),
 #else
-        btbh_cloud_light(input.world_position)
+        btbh_cloud_light(input.world_position),
 #endif
+        true
     );
     lighting += sun_lighting;
     lighting += evaluate_directional_light(
@@ -4852,10 +4904,11 @@ FragmentOutput shade_fragment(FragmentInput input)
         secondary_directional_visibility(
             input.world_position,
             normal
-        )
+        ),
 #else
-        1.0f
+        1.0f,
 #endif
+        true
     );
 #endif
     /* The sun, fill and sky dim where the spot's own occluder shadows them (see

@@ -6,6 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.50.0] — 2026-12-25
+
+0.50.0: wet ground that is dark and doesn't mirror the sky, as an option asked for by Be The Bullet Hell v2, whose
+soaked street threw a storm's light back white.
+
+- **`btbh_gpu_window_scene_set_wet_ground`** (`BTBHGPUSceneWetGround`, `BTBH_GPU_SCENE_HAS_WET_GROUND`), on level faces of
+  the GROUND and PAVING details:
+  - `ground_darkening` and `puddle_darkening` take that share of the albedo, at any wetness and without a change of gloss;
+  - `mirror_limit` keeps the sky's, the sun's and the fill's mirror images under what a matt surface of that albedo would
+    show of the same light. Lamps, the spot, point lights, the cascades and the screen-space reflections aren't limited.
+- It works in the full, the cel, the cover's and the lean scene shaders. It takes three words of the scene's uniform
+  block that were 0: no new pipeline, texture or shader file, and it may change every frame.
+- In v2's own storm by day (its build of 0.47.1 with these shaders, the values 0.1, 0.85 and 0.1 written in, wetness 1,
+  rain 0.2): a puddle shows at 23 levels on a street of 52 (before: 45 on 57; with v2's cap of the wetness at 0.4: 52 on
+  58), and the glints over 200 levels go from 182 pixels to 1.
+- Without the call nothing changes: that storm, drawn with these shaders and nothing set, is the old one to the byte.
+- Cost: about 0.06 ms of GPU time at a 3840 x 2160 render, set or not (the frame bench's rain, RTX 3070 Ti: 8.75 to 8.81
+  ms a frame; the lean shaders 6.99 to 7.07). Not measured on a phone.
+- `btbh_gpu_scene_cel_look_smoke` checks it (the sheen in three shader tiers, a lamp's kept to the byte, the darkenings).
+
 ## [0.49.2] — 2026-12-24
 
 0.49.2: no rows of dots along a moving body's shadow under FSR 3, asked for by Be The Bullet Hell v2. Two of the 214

@@ -10,8 +10,8 @@ extern "C" {
 
 /* The version of this API (semver, COORDINATION.md); release tags are v<major>.<minor>.<patch>. */
 #define BTBH_GPU_VERSION_MAJOR 0
-#define BTBH_GPU_VERSION_MINOR 49
-#define BTBH_GPU_VERSION_PATCH 2
+#define BTBH_GPU_VERSION_MINOR 50
+#define BTBH_GPU_VERSION_PATCH 0
 
 #define BTBH_GPU_DRIVER_NAME_CAPACITY 32u
 /* Lamps (street lamps, car headlights) a scene draw weighs per pixel (BTBHGPUSceneLighting.lamp_*). */
@@ -6279,6 +6279,40 @@ BTBHGPUResult btbh_gpu_window_scene_set_radiance_cascades_reconstruction(
 );
 /* Defined when the reconstruction call and its enum exist (since 0.49.0). */
 #define BTBH_GPU_SCENE_HAS_RC_RECONSTRUCTION 1
+
+/* Wet ground that reads as wet by being dark, not by mirroring the sky (since 0.50.0, asked for by Be The Bullet Hell
+   v2). It works on level faces of the GROUND and PAVING surface details (patterns 1 and 4), on top of what
+   BTBHGPUSceneLighting.surface_wetness does and however wet that makes them, 0 too: a game fades it in and out with its
+   rain itself. Zeroed: as before.
+   - ground_darkening, 0 to 1: the ground's albedo times 1 - it, its gloss unchanged.
+   - puddle_darkening, 0 to 1: the puddles' albedo times 1 - it, on top of the ground's. Linear:
+     0.85 shows about 0.4 of the brightness round it on screen where the light on both is the same.
+   - mirror_limit, 0 and up, 0 for none: how bright the sky, the sun (directional_*) and the fill
+     (secondary_directional_*) may be as mirror images in the ground: each less than a matt surface of this albedo would
+     show of the same light. It bends toward the limit and doesn't clip, so a mirror image far below it keeps nearly all
+     its light. A city street's albedo is about 0.1 to 0.2. The lamps, the spot, the point lights, the cascades' light
+     and the screen-space reflections aren't limited, so a soaked street (surface_wetness 1) keeps them while the sky's
+     and the sun's glare is gone. It holds on a cover that lies on such ground too; the darkenings lie under it.
+   The rings of BTBHGPUSceneLighting.rain take their depth from rain itself, which nothing else reads: a lower rain
+   makes them shallower. */
+typedef struct BTBHGPUSceneWetGround {
+    float ground_darkening;
+    float puddle_darkening;
+    float mirror_limit;
+    float reserved; /* 0 */
+} BTBHGPUSceneWetGround;
+
+/* Sets it for the window's following presents and renders to targets, copied at the call, until the next; NULL: none.
+   BTBH_GPU_INVALID_ARGUMENT, keeping what it had: a NULL window, a value outside its range or not finite, reserved not
+   0. No pipeline or texture depends on it, so it may change every frame. Shaders from before 0.50.0 ignore it. report
+   may be NULL. Call it on the thread that presents, between presents. */
+BTBHGPUResult btbh_gpu_window_scene_set_wet_ground(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneWetGround *wet_ground,
+    BTBHGPUSceneReport *report
+);
+/* Defined when the wet ground call and its struct exist (since 0.50.0). */
+#define BTBH_GPU_SCENE_HAS_WET_GROUND 1
 
 /* Defined when btbh_gpu_window_scene_set_cel_look, btbh_gpu_scene_cel_look_defaults, BTBHGPUSceneCelLook, the
    BTBH_GPU_SCENE_CEL_* bits, BTBH_GPU_SCENE_BATCH_NO_CEL and BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS exist (RFC 0036

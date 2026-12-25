@@ -749,6 +749,13 @@ In 0.49.2 (`v0.49.2`, 2026-12-24; two compiled shader files change, no API chang
 along a moving body's shadow. Nothing to call, and the game hands over nothing new; ship the new shader set with the new
 library. Every game with FSR 3 gets it. Without FSR 3 no pixel changes.
 
+In 0.50.0 (`v0.50.0`, 2026-12-25; the scene's shader files change): wet ground that reads as wet by being dark, not by
+mirroring the sky (`btbh_gpu_window_scene_set_wet_ground`, `BTBH_GPU_SCENE_HAS_WET_GROUND`). For v2, with its rain, as
+often as it likes: `ground_darkening` 0.1, `puddle_darkening` 0.85 to 0.9 and `mirror_limit` 0.1, all faded with the rain,
+with `surface_wetness` up to 1 again. The storm's light then leaves no white street, and lamps, fires and the
+screen-space reflections stay in it. For shallower rain rings lower `BTBHGPUSceneLighting.rain` (0.2 instead of 0.7);
+that works with every version. Without the call every frame is as before; CHIMERA, v1 and Tyrian3D need only a rebuild.
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025 phase 2, draft),

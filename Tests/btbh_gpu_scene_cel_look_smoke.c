@@ -51,6 +51,9 @@
  *   share is the cover's: a dark snow over every level face draws no sheen at strength 0 and the same frame over the
  *   wet plane as over the dry one; MUD's puddles keep a sheen at strength 0 on the dry plane, none without the edge
  *   noise (7f06c85cc's twins fail both).
+ * - The wet ground (0.50.0, btbh_gpu_window_scene_set_wet_ground): zeroed it draws as none to the byte; mirror_limit
+ *   takes the sun's sheen off the soaked plane in the full shader, under the look and in the lean tier, and leaves a
+ *   lamp's to the byte; the darkenings show on dry ground, the puddles' in places, never off the ground's details.
  * - The face normal (decision 25): two bands with their threshold at the ground's N.L; a normal-mapped plane (normal
  *   detail 1) and tiles whose vertex normals lean (normal detail 0, v2's kit) spread over 40 levels without
  *   BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL and under 5 with it, the same at either normal detail, without a
@@ -1950,6 +1953,148 @@ static void check_wet_sheen(SmokeWindow *smoke) {
     set_look(smoke, NULL);
 }
 
+static uint32_t brightest_green(const uint8_t *pixels) {
+    uint32_t most = 0u;
+    for (uint32_t level = 0u; level < 256u && green_above(pixels, level) > 0u; ++level) {
+        most = level;
+    }
+    return most;
+}
+
+/* btbh_gpu_window_scene_set_wet_ground (since 0.50.0). A zeroed one draws as none, to the byte. Its mirror_limit takes
+   the sun's sheen off the soaked plane in the full shader, under the cel look and in the lean tier, and leaves a lamp's
+   sheen as it was, to the byte; its darkenings show on the dry plane too, the puddles' only in places; none of it
+   touches a surface without the ground's details. A value outside its range is refused and changes nothing. */
+static void check_wet_ground(SmokeWindow *smoke) {
+    BTBHGPUSceneReport report;
+    BTBHGPUSceneWetGround ground;
+    memset(&ground, 0, sizeof(ground));
+    BTBHGPUSceneCelLook cel;
+    btbh_gpu_scene_cel_look_defaults(&cel);
+    cel.flags = BTBH_GPU_SCENE_CEL_BANDS;
+    Scene wet;
+    sheen_scene(smoke, 1.0f, &wet);
+    Scene lean = wet;
+    lean.post.flags |= BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS;
+    Scene lamp = wet;
+    lamp.lighting.directional_energy = 0.0f;
+    lamp.lighting.lamp_count = 1u;
+    lamp.lighting.lamp_core_radius = 1.0f;
+    lamp.lighting.lamp_position_reach[0][1] = 3.0f;
+    lamp.lighting.lamp_position_reach[0][2] = -4.0f;
+    lamp.lighting.lamp_position_reach[0][3] = 20.0f;
+    lamp.lighting.lamp_color_energy[0][0] = 1.0f;
+    lamp.lighting.lamp_color_energy[0][1] = 1.0f;
+    lamp.lighting.lamp_color_energy[0][2] = 1.0f;
+    lamp.lighting.lamp_color_energy[0][3] = 20.0f;
+    Scene dry;
+    sheen_scene(smoke, 0.0f, &dry);
+    Scene plain = wet;
+    plain.name = "wet plane without a detail";
+    plain.batches[0].detail_parameters[3] = 0.0f;
+
+    const struct {
+        const char *name;
+        const Scene *scene;
+        const BTBHGPUSceneCelLook *look;
+    } mirrored[3] = { { "full", &wet, NULL }, { "cel", &wet, &cel }, { "lean", &lean, NULL } };
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        assert(btbh_gpu_window_scene_set_wet_ground(smoke->window, NULL, &report) == BTBH_GPU_OK);
+        uint8_t *none = render(smoke, mirrored[index].scene, mirrored[index].look);
+        assert(btbh_gpu_window_scene_set_wet_ground(smoke->window, &ground, &report) == BTBH_GPU_OK);
+        uint8_t *zeroed = render(smoke, mirrored[index].scene, mirrored[index].look);
+        BTBHGPUSceneWetGround limited = ground;
+        limited.mirror_limit = 0.1f;
+        assert(btbh_gpu_window_scene_set_wet_ground(smoke->window, &limited, &report) == BTBH_GPU_OK);
+        uint8_t *kept = render(smoke, mirrored[index].scene, mirrored[index].look);
+        const uint32_t median = green_median(none);
+        printf("wet ground (%s): the sun's sheen, brightest %u over a median of %u, with mirror_limit 0.1 %u over %u\n",
+            mirrored[index].name, brightest_green(none), median, brightest_green(kept), green_median(kept));
+        dump("wet-ground-none", none);
+        dump("wet-ground-limit", kept);
+        expect_same("a zeroed wet ground", none, zeroed);
+        assert(brightest_green(none) > median + 60u);
+        assert(brightest_green(kept) < median + 40u);
+        free(kept);
+        free(zeroed);
+        free(none);
+    }
+
+    /* The lamp's sheen is there, and the limit leaves it. */
+    BTBHGPUSceneWetGround all = ground;
+    all.mirror_limit = 0.1f;
+    assert(btbh_gpu_window_scene_set_wet_ground(smoke->window, NULL, &report) == BTBH_GPU_OK);
+    uint8_t *lamp_none = render(smoke, &lamp, NULL);
+    uint8_t *dry_none = render(smoke, &dry, NULL);
+    uint8_t *plain_none = render(smoke, &plain, NULL);
+    assert(btbh_gpu_window_scene_set_wet_ground(smoke->window, &all, &report) == BTBH_GPU_OK);
+    uint8_t *lamp_limited = render(smoke, &lamp, NULL);
+    assert(brightest_green(lamp_none) > green_median(lamp_none) + 40u);
+    expect_same("a lamp's sheen under mirror_limit", lamp_none, lamp_limited);
+
+    /* The darkenings on the dry plane: the ground's everywhere, the puddles' in places. */
+    BTBHGPUSceneWetGround dark = ground;
+    dark.ground_darkening = 0.5f;
+    assert(btbh_gpu_window_scene_set_wet_ground(smoke->window, &dark, &report) == BTBH_GPU_OK);
+    uint8_t *dry_dark = render(smoke, &dry, NULL);
+    dark.ground_darkening = 0.0f;
+    dark.puddle_darkening = 0.85f;
+    assert(btbh_gpu_window_scene_set_wet_ground(smoke->window, &dark, &report) == BTBH_GPU_OK);
+    uint8_t *dry_puddles = render(smoke, &dry, NULL);
+    uint32_t darker = 0u;
+    uint32_t in_puddles = 0u;
+    uint32_t untouched = 0u;
+    for (uint32_t index = 0u; index < TEXELS; ++index) {
+        const uint8_t before = dry_none[index * 4u + 1u];
+        darker += dry_dark[index * 4u + 1u] < before ? 1u : 0u;
+        in_puddles += dry_puddles[index * 4u + 1u] + 10u < before ? 1u : 0u;
+        untouched += dry_puddles[index * 4u + 1u] == before ? 1u : 0u;
+    }
+    printf("wet ground: of %u pixels ground_darkening 0.5 darkens %u; puddle_darkening 0.85 darkens %u by over 10 "
+           "levels and leaves %u\n", TEXELS, darker, in_puddles, untouched);
+    dump("wet-ground-puddles", dry_puddles);
+    assert(darker * 10u > TEXELS * 8u);
+    assert(in_puddles * 50u > TEXELS && untouched * 50u > TEXELS);
+
+    dark.ground_darkening = 0.5f;
+    dark.mirror_limit = 0.1f;
+    assert(btbh_gpu_window_scene_set_wet_ground(smoke->window, &dark, &report) == BTBH_GPU_OK);
+    uint8_t *plain_dark = render(smoke, &plain, NULL);
+    expect_same("a surface without the ground's details", plain_none, plain_dark);
+
+    /* Refusals keep what was set. */
+    const float bad[4][4] = { { -0.1f, 0.0f, 0.0f, 0.0f }, { 0.0f, 1.5f, 0.0f, 0.0f }, { 0.0f, 0.0f, NAN, 0.0f },
+        { 0.0f, 0.0f, 0.0f, 1.0f } };
+    for (uint32_t index = 0u; index < 4u; ++index) {
+        BTBHGPUSceneWetGround refused;
+        refused.ground_darkening = bad[index][0];
+        refused.puddle_darkening = bad[index][1];
+        refused.mirror_limit = bad[index][2];
+        refused.reserved = bad[index][3];
+        assert(btbh_gpu_window_scene_set_wet_ground(smoke->window, &refused, &report) == BTBH_GPU_INVALID_ARGUMENT);
+        assert(report.message[0] != '\0');
+    }
+    assert(btbh_gpu_window_scene_set_wet_ground(NULL, &dark, NULL) == BTBH_GPU_INVALID_ARGUMENT);
+    dark.ground_darkening = 0.0f;
+    uint8_t *after_refusals = render(smoke, &dry, NULL);
+    assert(btbh_gpu_window_scene_set_wet_ground(smoke->window, &dark, &report) == BTBH_GPU_OK);
+    uint8_t *without_ground = render(smoke, &dry, NULL);
+    assert(green_median(after_refusals) < green_median(without_ground));
+
+    assert(btbh_gpu_window_scene_set_wet_ground(smoke->window, NULL, &report) == BTBH_GPU_OK);
+    set_look(smoke, NULL);
+    free(without_ground);
+    free(after_refusals);
+    free(plain_dark);
+    free(dry_puddles);
+    free(dry_dark);
+    free(lamp_limited);
+    free(plain_none);
+    free(dry_none);
+    free(lamp_none);
+}
+
+
 /* A flat grey ground seen from straight above (the picture all ground), lit by the sun alone at 30 degrees: flat ground
    takes N.L 0.5, the look's two bands' threshold. `mesh` the plane or the tiles; `normal_map` the smoke's; `shadows`
    the sun's shadow (a shadowed file) or none (the _unshadowed files); `scale` the ground's size and the camera's
@@ -2833,6 +2978,7 @@ int main(void) {
         check_sun_fade(&smoke);
         check_roughness(&smoke);
         check_wet_sheen(&smoke);
+        check_wet_ground(&smoke);
         check_face_normal(&smoke);
         check_rim_sun(&smoke);
         check_tone_fields(&smoke);

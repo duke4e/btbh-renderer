@@ -156,14 +156,16 @@ typedef struct BTBHGPUSceneFragmentUniforms {
     float sun_direction_size[4];
     float procedural_controls[4];
     float detail_parameters[4];
-    /* x the surface wetness, y the window glow, z the rain (BTBHGPUSceneLighting), w reserved. */
+    /* x the surface wetness, y the window glow, z the rain (BTBHGPUSceneLighting), w
+       BTBHGPUSceneWetGround.mirror_limit. */
     float surface_wetness[4];
     /* Cloud shadows (BTBHGPUSceneLighting): xy the layer's drift, z noise cells per render unit, w the share of
        the sun they take; cloud_shape x the sky's share under clouds, y their edges' width, z the layer's
-       height, w reserved. */
+       height, w BTBHGPUSceneWetGround.ground_darkening. */
     float cloud_controls[4];
     float cloud_shape[4];
-    /* x the street lamps in use, y their core radius (BTBHGPUSceneLighting), zw reserved. */
+    /* x the street lamps in use, y their core radius (BTBHGPUSceneLighting), z the height fade's phase, w
+       BTBHGPUSceneWetGround.puddle_darkening. */
     float lamp_controls[4];
     float lamp_position_reach[BTBH_GPU_SCENE_MAX_LAMPS][4];
     float lamp_color_energy[BTBH_GPU_SCENE_MAX_LAMPS][4];
@@ -13792,6 +13794,8 @@ typedef struct BTBHGPUSceneFrameSetup {
        to 2^24). height_fade_advance: such a frame, whose count the present moves once it has committed the frame (a
        present refused after btbh_gpu_scene_prepare_frame leaves it). */
     uint32_t height_fade_phase;
+    /* The window's wet ground (btbh_gpu_window_scene_set_wet_ground, since 0.50.0): spare words of the fragment block. */
+    BTBHGPUSceneWetGround wet_ground;
     bool height_fade_advance;
     /* RFC 0028, BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS in a prewarm's post (set by the prewarm after
        btbh_gpu_scene_prepare_frame, false in a present): a faded batch's pipelines without the bit are made too. */
@@ -15129,6 +15133,10 @@ static void btbh_gpu_scene_frame_uniforms(
     fragment_uniforms->cloud_shape[0] = lighting->cloud_coverage;
     fragment_uniforms->cloud_shape[1] = lighting->cloud_softness;
     fragment_uniforms->cloud_shape[2] = lighting->cloud_height;
+    /* BTBHGPUSceneWetGround (0.50.0), in three words that were 0. */
+    fragment_uniforms->surface_wetness[3] = setup->wet_ground.mirror_limit;
+    fragment_uniforms->cloud_shape[3] = setup->wet_ground.ground_darkening;
+    fragment_uniforms->lamp_controls[3] = setup->wet_ground.puddle_darkening;
     {
         const uint32_t lamp_count =
             view_lighting->lamp_count < BTBH_GPU_SCENE_MAX_LAMPS
@@ -16595,6 +16603,7 @@ static bool btbh_gpu_scene_prepare_frame(
     /* (Decision 21: the tone fields count only under PBR Neutral, which alone reads them.) */
     setup->cel_grade_files = btbh_cel_grades(&window->cel_look, post->tonemap_mode);
     setup->cel_ao_files = btbh_cel_ao_steps(&window->cel_look) != 0u;
+    setup->wet_ground = window->wet_ground;
     /* RFC 0016: BTBH_GPU_SCENE_PREPASS=0 ignores BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS (for measuring). */
     const char *prepass = SDL_getenv("BTBH_GPU_SCENE_PREPASS");
     setup->prepass = !(prepass != NULL && strcmp(prepass, "0") == 0);
@@ -28423,6 +28432,41 @@ BTBHGPUResult btbh_gpu_window_scene_set_radiance_cascades_reconstruction(
     const BTBHGPUResult result = problem != NULL ? BTBH_GPU_INVALID_ARGUMENT : BTBH_GPU_OK;
     if (problem == NULL) {
         window->rc_fast_reconstruction = reconstruction == BTBH_GPU_SCENE_RC_RECONSTRUCTION_FAST;
+    }
+    if (report != NULL) {
+        report->result = result;
+        (void)snprintf(report->message, sizeof(report->message), "%s", problem != NULL ? problem : "");
+    }
+    return result;
+}
+
+BTBHGPUResult btbh_gpu_window_scene_set_wet_ground(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneWetGround *wet_ground,
+    BTBHGPUSceneReport *report
+) {
+    const char *problem = NULL;
+    if (window == NULL) {
+        problem = "Wet ground: the window is NULL";
+    } else if (wet_ground != NULL) {
+        /* (Written so that a NaN fails.) */
+        if (!(wet_ground->ground_darkening >= 0.0f && wet_ground->ground_darkening <= 1.0f)) {
+            problem = "Wet ground: ground_darkening is outside 0 to 1";
+        } else if (!(wet_ground->puddle_darkening >= 0.0f && wet_ground->puddle_darkening <= 1.0f)) {
+            problem = "Wet ground: puddle_darkening is outside 0 to 1";
+        } else if (!(wet_ground->mirror_limit >= 0.0f && isfinite(wet_ground->mirror_limit))) {
+            problem = "Wet ground: mirror_limit is below 0 or not finite";
+        } else if (wet_ground->reserved != 0.0f) {
+            problem = "Wet ground: reserved is not 0";
+        }
+    }
+    const BTBHGPUResult result = problem != NULL ? BTBH_GPU_INVALID_ARGUMENT : BTBH_GPU_OK;
+    if (problem == NULL) {
+        if (wet_ground != NULL) {
+            window->wet_ground = *wet_ground;
+        } else {
+            SDL_zero(window->wet_ground);
+        }
     }
     if (report != NULL) {
         report->result = result;
