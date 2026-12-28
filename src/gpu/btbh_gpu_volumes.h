@@ -59,6 +59,9 @@
 #define BTBH_VOLUME_CONTROL_GLOBAL_UNLIT 2u
 #define BTBH_VOLUME_CONTROL_SHADOW 4u
 #define BTBH_VOLUME_CONTROL_FOUR_TAPS 8u
+/* (Since 0.51.0) BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS. */
+#define BTBH_VOLUME_CONTROL_THIN 16u
+#define BTBH_VOLUME_THIN_STEPS 8u
 
 /* BTBHVolumeFieldUniforms.info[1] is the field's flags; info[2] 1 with a texture, info[3] 1 with a previous one. */
 
@@ -135,7 +138,8 @@ typedef struct BTBHVolumeApplyUniforms {
     /* near, far, the curve's constant, the opacity cap (resolved: btbh_volume_opacity_cap, 1 with the global medium's
        own cap, which the integrate pass's variant takes) */
     float depth[4];
-    float controls[4];                   /* reactive_scale, 0, 0, 0 */
+    /* reactive_scale; (since 0.51.0) the slices' profile, 0 none, 1 three knots, 2 the global-cap variant's one; 0, 0 */
+    float controls[4];
     /* The pixels this view's apply owns (btbh_volume_owner_keeps): the first and the second view's planes. */
     float owner_first[4];
     float owner_second[4];
@@ -581,10 +585,11 @@ static inline bool btbh_volume_check(const BTBHGPUSceneVolumes *volumes, char *m
     }
     /* (Bit 2 is free: the first build's composite fold, removed, refused as unknown. Since 0.33.0 ANALYTIC_SLABS, bit
        5, at every quality; since 0.34.0 PREWARM_SHARES, bit 6, at every quality, so a volume's CLEARS_SHARE (64 too)
-       put here by mistake is taken as it; bit 7 stays refused.) */
+       put here by mistake is taken as it; since 0.51.0 THIN_LAYERS, bit 7, at every quality.) */
     const uint32_t known = BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL | BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT |
         BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES | BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL |
-        BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS | BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES;
+        BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS | BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES |
+        BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS;
     const char *problem = NULL;
     if (volumes->quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_COUNT) {
         problem = "quality is unknown";
@@ -1600,6 +1605,20 @@ static inline float btbh_volume_by_height(const float c[3], const float p[3]) {
     return length > 1.0e-6f ? fabsf(d[1]) / length : 1.0f;
 }
 
+/* The height fog's optical depth along a segment (density * exp(-falloff (y - base)), capped as the grid's). */
+static inline float btbh_volume_height_integral(const float height[4], float y0, float dy, float length) {
+    if (!(height[0] > 0.0f)) {
+        return 0.0f;
+    }
+    float e0 = -height[2] * (y0 - height[1]);
+    e0 = e0 < BTBH_VOLUME_HEIGHT_EXPONENT_LIMIT ? e0 : BTBH_VOLUME_HEIGHT_EXPONENT_LIMIT;
+    const float k = height[2] * dy;
+    if (fabsf(k * length) < 1.0e-4f) {
+        return height[0] * expf(e0) * length;
+    }
+    return height[0] * expf(e0) * (1.0f - expf(-k * length)) / k;
+}
+
 /* ---- The medium at a point ---- */
 
 typedef struct BTBHVolumeMedium {
@@ -1612,7 +1631,112 @@ typedef struct BTBHVolumeMedium {
     float local_extinction;    /* the local volumes' share of sigma_t */
     /* (Since 0.20.0, for the global-cap variant) the global medium's share of sigma_t. */
     float global_extinction;
+    /* (Since 0.51.0, BTBH_VOLUME_CONTROL_THIN) the extinction taken over the slice (the height fog's, the local
+       volumes'), its parts gathered by the slice's quarters and its moment (times the way through the slice, 0..1). */
+    float thin_extinction;
+    float thin_knots[3];
+    float thin_moment;
 } BTBHVolumeMedium;
+
+/* (Since 0.51.0, BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS) a volume over a slice, from start on along way (the whole slice):
+   its average weight, that times its average r, its weight's moment and the parts of the average gathered by the
+   slice's quarters. The part of the slice inside the shape is cut in BTBH_VOLUME_THIN_STEPS, each taken at its middle
+   and shared out over the quarters it spans, so a sheet far thinner than the slice counts in full. */
+typedef struct BTBHVolumeThin {
+    float weight;
+    float weight_r;
+    float moment;
+    float knots[3];
+} BTBHVolumeThin;
+
+static inline void btbh_volume_thin_weight(const BTBHVolumeRecord *record, const float start[3], const float way[3],
+    BTBHVolumeThin *out) {
+    memset(out, 0, sizeof(*out));
+    const float d[3] = {start[0] - record->center_density[0], start[1] - record->center_density[1],
+        start[2] - record->center_density[2]};
+    const float a[3] = {btbh_volume_dot3(record->inverse_x, d), btbh_volume_dot3(record->inverse_y, d),
+        btbh_volume_dot3(record->inverse_z, d)};
+    const float b[3] = {btbh_volume_dot3(record->inverse_x, way), btbh_volume_dot3(record->inverse_y, way),
+        btbh_volume_dot3(record->inverse_z, way)};
+    float t0 = 0.0f;
+    float t1 = 1.0f;
+    if (record->info[0] == (uint32_t)BTBH_GPU_SCENE_VOLUME_BOX) {
+        for (int axis = 0; axis < 3; ++axis) {
+            if (fabsf(b[axis]) > 1.0e-7f) {
+                const float u0 = (-1.0f - a[axis]) / b[axis];
+                const float u1 = (1.0f - a[axis]) / b[axis];
+                t0 = fmaxf(t0, fminf(u0, u1));
+                t1 = fminf(t1, fmaxf(u0, u1));
+            } else if (fabsf(a[axis]) >= 1.0f) {
+                t1 = -1.0f;
+            }
+        }
+    } else {
+        const float bb = btbh_volume_dot3(b, b);
+        const float ab = btbh_volume_dot3(a, b);
+        const float root = ab * ab - bb * (btbh_volume_dot3(a, a) - 1.0f);
+        if (!(bb > 0.0f) || root <= 0.0f) {
+            return;
+        }
+        t0 = fmaxf(t0, (-ab - sqrtf(root)) / bb);
+        t1 = fminf(t1, (-ab + sqrtf(root)) / bb);
+    }
+    const float step = (t1 - t0) / (float)BTBH_VOLUME_THIN_STEPS;
+    if (!(step > 0.0f)) {
+        return;
+    }
+    for (uint32_t index = 0u; index < BTBH_VOLUME_THIN_STEPS; ++index) {
+        const float from = t0 + step * (float)index;
+        const float t = from + 0.5f * step;
+        const float p[3] = {start[0] + way[0] * t, start[1] + way[1] * t, start[2] + way[2] * t};
+        float r = 0.0f;
+        const float w = btbh_volume_shape_weight(record, p, &r) * step;
+        out->weight += w;
+        out->weight_r += w * r;
+        out->moment += w * t;
+        for (int knot = 0; knot < 3; ++knot) {
+            out->knots[knot] += w * btbh_volume_saturate((0.25f * (float)(knot + 1) - from) / step);
+        }
+    }
+}
+
+/* (Since 0.51.0) the shares of the medium's extinction gathered by the slice's quarters, what isn't taken over the
+   slice even in it. */
+static inline void btbh_volume_thin_knots(const BTBHVolumeMedium *medium, float knots[3]) {
+    const float rest = fmaxf(medium->extinction - medium->thin_extinction, 0.0f);
+    for (int knot = 0; knot < 3; ++knot) {
+        const float even = 0.25f * (float)(knot + 1);
+        knots[knot] = medium->extinction > BTBH_VOLUME_EMPTY
+            ? btbh_volume_saturate((medium->thin_knots[knot] + rest * even) / medium->extinction)
+            : even;
+    }
+}
+
+/* (Since 0.51.0) where in a slice's share of the media a point f (0..1) of the way through it lies: knots joined by
+   straight lines (the apply pass's volume_thin_share). */
+static inline float btbh_volume_thin_share(float f, const float knots[3]) {
+    const float x = btbh_volume_saturate(f) * 4.0f;
+    if (x < 1.0f) {
+        return knots[0] * x;
+    }
+    if (x < 2.0f) {
+        return knots[0] + (knots[1] - knots[0]) * (x - 1.0f);
+    }
+    return x < 3.0f ? knots[1] + (knots[2] - knots[1]) * (x - 2.0f) : knots[2] + (1.0f - knots[2]) * (x - 3.0f);
+}
+
+/* (Since 0.51.0) the point a froxel is lit at: with BTBH_VOLUME_CONTROL_THIN the middle of what its slice holds, else
+   its centre p, left as it is. */
+static inline void btbh_volume_thin_point(const BTBHVolumeFroxelUniforms *u, uint32_t i, uint32_t j, uint32_t k,
+    const BTBHVolumeMedium *medium, float p[3]) {
+    if ((u->controls[2] & BTBH_VOLUME_CONTROL_THIN) == 0u || !(medium->extinction > BTBH_VOLUME_EMPTY)) {
+        return;
+    }
+    const float rest = fmaxf(medium->extinction - medium->thin_extinction, 0.0f);
+    const float middle = btbh_volume_saturate((medium->thin_moment + 0.5f * rest) / medium->extinction);
+    (void)btbh_volume_froxel_point(u->inverse_view_projection, u->view_projection, u->grid, u->depth, (float)i + 0.5f,
+        (float)j + 0.5f, (float)k + middle, p);
+}
 
 static inline void btbh_volume_medium_add(BTBHVolumeMedium *medium, float sigma, const float albedo[3], float g,
     const float emission[3], float light_scale, bool lit, bool local_lights) {
@@ -1689,6 +1813,20 @@ static inline void btbh_volume_medium_at_shared(const BTBHVolumeFroxelUniforms *
     uint32_t i, uint32_t j, uint32_t k, const float p[3], BTBHVolumeFieldReader reader, void *context,
     const BTBHVolumeChurnRead *read, bool shares, BTBHVolumeMedium *out) {
     memset(out, 0, sizeof(*out));
+    /* (Since 0.51.0: the slice's near end and the way through it, for what is taken over it.) */
+    bool thin_layers = (u->controls[2] & BTBH_VOLUME_CONTROL_THIN) != 0u;
+    float slice_start[3] = {0.0f, 0.0f, 0.0f};
+    float slice_way[3] = {0.0f, 0.0f, 0.0f};
+    if (thin_layers) {
+        float end[3] = {0.0f, 0.0f, 0.0f};
+        thin_layers = btbh_volume_froxel_point(u->inverse_view_projection, u->view_projection, u->grid, u->depth,
+                (float)i + 0.5f, (float)j + 0.5f, (float)k, slice_start) &&
+            btbh_volume_froxel_point(u->inverse_view_projection, u->view_projection, u->grid, u->depth,
+                (float)i + 0.5f, (float)j + 0.5f, (float)k + 1.0f, end);
+        for (int axis = 0; axis < 3; ++axis) {
+            slice_way[axis] = end[axis] - slice_start[axis];
+        }
+    }
     const uint32_t octaves = u->controls[1];
     const uint32_t first = u->controls[0];
     const uint32_t count = u->grid[3];
@@ -1722,15 +1860,34 @@ static inline void btbh_volume_medium_at_shared(const BTBHVolumeFroxelUniforms *
     const float camera[3] = {u->camera_position[0], u->camera_position[1], u->camera_position[2]};
     const bool global_lit = (u->controls[2] & BTBH_VOLUME_CONTROL_GLOBAL_UNLIT) == 0u;
     float global = u->global_albedo_density[3];
-    if (u->height[0] > 0.0f) {
+    if (u->height[0] > 0.0f && thin_layers) {
+        /* (Since 0.51.0: the height fog's average over the slice, and its parts by the quarters.) */
+        out->thin_extinction = btbh_volume_height_integral(u->height, slice_start[1], slice_way[1], 1.0f);
+        for (int knot = 0; knot < 3; ++knot) {
+            out->thin_knots[knot] = btbh_volume_height_integral(u->height, slice_start[1], slice_way[1],
+                0.25f * (float)(knot + 1));
+        }
+        global += out->thin_extinction;
+    } else if (u->height[0] > 0.0f) {
         float exponent = -u->height[2] * (p[1] - u->height[1]);
         exponent = exponent < BTBH_VOLUME_HEIGHT_EXPONENT_LIMIT ? exponent : BTBH_VOLUME_HEIGHT_EXPONENT_LIMIT;
         global += u->height[0] * expf(exponent);
     }
+    float thin_scale = clear;
     /* (Since 0.19.1: the start and the ramp, height[3] and scales[3], at the point's view depth.) */
     if (u->height[3] > 0.0f || u->scales[3] > 0.0f) {
-        global *= btbh_volume_haze_factor(u->height[3], u->scales[3], btbh_volume_view_depth(u->view_projection, p));
+        const float haze =
+            btbh_volume_haze_factor(u->height[3], u->scales[3], btbh_volume_view_depth(u->view_projection, p));
+        global *= haze;
+        thin_scale *= haze;
     }
+    /* (The height fog's moment from its parts: a quarter's at its middle.) */
+    out->thin_extinction *= thin_scale;
+    for (int knot = 0; knot < 3; ++knot) {
+        out->thin_knots[knot] *= thin_scale;
+    }
+    out->thin_moment = 0.875f * out->thin_extinction -
+        0.25f * (out->thin_knots[0] + out->thin_knots[1] + out->thin_knots[2]);
     btbh_volume_medium_add(out, global * clear, u->global_albedo_density, u->global_emission_g[3],
         u->global_emission_g, 1.0f, global_lit, true);
     /* (Since 0.20.0: the global medium's own share, which the global-cap variant stores.) */
@@ -1794,12 +1951,26 @@ static inline void btbh_volume_medium_at_shared(const BTBHVolumeFroxelUniforms *
             continue;
         }
         float r = 0.0f;
-        const float w = btbh_volume_shape_weight(record, p, &r);
+        float w = 0.0f;
+        float noise_point[3] = {p[0], p[1], p[2]};
+        BTBHVolumeThin thin;
+        memset(&thin, 0, sizeof(thin));
+        if (thin_layers) {
+            /* (Since 0.51.0: the volume's average over the slice, its noise at the middle of what the slice holds.) */
+            btbh_volume_thin_weight(record, slice_start, slice_way, &thin);
+            w = thin.weight;
+            r = w > 0.0f ? thin.weight_r / w : 0.0f;
+            for (int axis = 0; w > 0.0f && axis < 3; ++axis) {
+                noise_point[axis] = slice_start[axis] + slice_way[axis] * (thin.moment / w);
+            }
+        } else {
+            w = btbh_volume_shape_weight(record, p, &r);
+        }
         if (w <= 0.0f) {
             continue;
         }
         const float noise = btbh_volume_noise_factor_turned(record->inverse_y[3], record->inverse_z[3],
-            record->noise_light, p, octaves, btbh_volume_record_churn(record, read));
+            record->noise_light, noise_point, octaves, btbh_volume_record_churn(record, read));
         const float sigma = record->center_density[3] * w * noise;
         if (sigma <= 0.0f) {
             continue;
@@ -1812,6 +1983,12 @@ static inline void btbh_volume_medium_at_shared(const BTBHVolumeFroxelUniforms *
         btbh_volume_medium_add(out, sigma, record->albedo_g, record->albedo_g[3], emission, record->noise_light[3],
             (flags & BTBH_GPU_SCENE_VOLUME_UNLIT) == 0u, (flags & BTBH_GPU_SCENE_VOLUME_NO_LOCAL_LIGHTS) == 0u);
         out->local_extinction += sigma;
+        const float volume_scale = record->center_density[3] * noise;
+        out->thin_extinction += volume_scale * thin.weight;
+        out->thin_moment += volume_scale * thin.moment;
+        for (int knot = 0; knot < 3; ++knot) {
+            out->thin_knots[knot] += volume_scale * thin.knots[knot];
+        }
     }
 }
 
@@ -2058,6 +2235,7 @@ static inline void btbh_volume_froxel_churned(const BTBHVolumeFroxelUniforms *u,
     }
     BTBHVolumeMedium medium;
     btbh_volume_medium_at_shared(u, records, i, j, k, p, reader, context, read, shares, &medium);
+    btbh_volume_thin_point(u, i, j, k, &medium, p);
     float view[3] = {u->camera_position[0] - p[0], u->camera_position[1] - p[1], u->camera_position[2] - p[2]};
     const float length = sqrtf(btbh_volume_dot3(view, view));
     if (length > 1.0e-6f) {
@@ -2126,6 +2304,7 @@ static inline void btbh_volume_froxel_global_cap_churned(const BTBHVolumeFroxelU
     }
     BTBHVolumeMedium medium;
     btbh_volume_medium_at_shared(u, records, i, j, k, p, reader, context, read, shares, &medium);
+    btbh_volume_thin_point(u, i, j, k, &medium, p);
     float view[3] = {u->camera_position[0] - p[0], u->camera_position[1] - p[1], u->camera_position[2] - p[2]};
     const float length = sqrtf(btbh_volume_dot3(view, view));
     if (length > 1.0e-6f) {
@@ -2234,6 +2413,29 @@ static inline void btbh_volume_lookup(const float depth[4], uint32_t depth_count
     *share = q < 1.0f ? q : 1.0f;
 }
 
+/* (Since 0.51.0) the lookup with the apply block's controls[1] at 1 or 2: the slice holding view depth z, whose texel of
+   the froxel pass's visibility (nearest along z) holds the profile (stored: its g, b, a), then the lookup at the share
+   of that slice's media in front of z. */
+static inline uint32_t btbh_volume_thin_slice(const float depth[4], uint32_t depth_count, float z) {
+    const float q = btbh_volume_clamp(btbh_volume_slice_of(depth, z) * (float)depth_count, 0.0f, (float)depth_count);
+    const uint32_t slice = (uint32_t)q;
+    return slice < depth_count ? slice : depth_count - 1u;
+}
+
+static inline void btbh_volume_lookup_thin(const float depth[4], uint32_t depth_count, float z, float control,
+    const float stored[3], float *w, float *share) {
+    const float knots[3] = {
+        control > 1.5f ? 0.5f * stored[2] : stored[0], control > 1.5f ? stored[2] : stored[1],
+        control > 1.5f ? 0.5f + 0.5f * stored[2] : stored[2],
+    };
+    float q = btbh_volume_clamp(btbh_volume_slice_of(depth, z) * (float)depth_count, 0.0f, (float)depth_count);
+    const float slice = (float)btbh_volume_thin_slice(depth, depth_count, z);
+    q = slice + btbh_volume_thin_share(q - slice, knots);
+    const float boundary = q > 1.0f ? q : 1.0f;
+    *w = (boundary - 0.5f) / (float)depth_count;
+    *share = q < 1.0f ? q : 1.0f;
+}
+
 /* The pixels a view's full-screen pass owns (production_volume.hlsli's volume_owner_keeps): first and second are the
    first and the second view's halves as planes a u + b v + c (their clips in output pixels at the pixel's uv), w of
    first the drawing view's index, w of second 1 with two views. With two views the pixel is the one whose plane gives
@@ -2321,20 +2523,6 @@ static inline float btbh_volume_profile_integral(const BTBHVolumeFieldUniforms *
         }
     }
     return sum / fabsf(dy);
-}
-
-/* The height fog's optical depth along a segment (density * exp(-falloff (y - base)), capped as the grid's). */
-static inline float btbh_volume_height_integral(const float height[4], float y0, float dy, float length) {
-    if (!(height[0] > 0.0f)) {
-        return 0.0f;
-    }
-    float e0 = -height[2] * (y0 - height[1]);
-    e0 = e0 < BTBH_VOLUME_HEIGHT_EXPONENT_LIMIT ? e0 : BTBH_VOLUME_HEIGHT_EXPONENT_LIMIT;
-    const float k = height[2] * dy;
-    if (fabsf(k * length) < 1.0e-4f) {
-        return height[0] * expf(e0) * length;
-    }
-    return height[0] * expf(e0) * (1.0f - expf(-k * length)) / k;
 }
 
 /* (Since 0.19.1) the ramp's two shares of a segment whose exponent changes by x along it: shares[0] =

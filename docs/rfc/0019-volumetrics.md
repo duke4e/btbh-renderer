@@ -1040,6 +1040,13 @@ presets, prewarm). CHIMERA's: 2-3 days, after moving its pin from 0.14.2.
   - `temporal_blend` and `NO_TEMPORAL` as escape hatches.
 - **Banding in thin height fog** across 32 slices at `LOW`. Mitigated by `slice_curve`, `near` and `far` bracketing the
   ground, and the jitter.
+  - **Since 0.51.0** `BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS` (CHIMERA's mist over water, a sheet about a slice thick): the
+    froxel pass takes the height fog and the local volumes as averages over the slice and writes the shares gathered by
+    the slice's quarters into the visibility texture's free channels (g, b, a; the global-cap variant a alone, the share
+    by the half), and the apply pass reads where in its slice's media a pixel lies instead of where in its depth. A
+    sheet of 0.3 to 2 slices at 40 places among them: its optical depth ahead of a point is off by up to 344 % of the
+    whole without the bit, 9 % with it (20 % for a Gaussian, 25 to 32 % with the one share). The fields and the clearings
+    are still taken at the slice's middle, and the `IN_VOLUMES` variants don't read the shares.
 - **The fog of war's anchor plane on hills.** `ALONG_VIEW` reads at one height, so on v2's Height terrain the ground and
   the plane part by the hill's height. Phase 2's heightfield anchor fixes it. Flat stages are exact.
   - **CHIMERA on v0.21.1** (2026-11-29, measured on its shots; its field read on the one plane y = 0.35): the sight

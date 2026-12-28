@@ -194,15 +194,14 @@ static void check_refusals(void) {
         expect_refused(&v, expected); \
     } while (0)
     REFUSE(v.quality = BTBH_GPU_SCENE_VOLUME_QUALITY_COUNT, "quality is unknown");
-    REFUSE(v.flags = 0x80u, "flags has an unknown bit");
     /* (0.20.0: bit 4 is BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL; bit 2, the first 0.19.0 build's composite fold,
-       stays refused, and so does bit 7 (since 0.33.0 bit 5 is ANALYTIC_SLABS, since 0.34.0 bit 6 PREWARM_SHARES),
-       alone or with the known ones.) */
+       stays refused, alone or with the known ones (since 0.33.0 bit 5 is ANALYTIC_SLABS, since 0.34.0 bit 6
+       PREWARM_SHARES, since 0.51.0 bit 7 THIN_LAYERS).) */
     REFUSE(v.flags = 0x04u, "flags has an unknown bit");
     REFUSE(v.flags = 0x04u | BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL, "flags has an unknown bit");
-    REFUSE(v.flags = 0x80u | BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL, "flags has an unknown bit");
-    REFUSE(v.flags = 0x80u | BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS, "flags has an unknown bit");
-    REFUSE(v.flags = 0x80u | BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES, "flags has an unknown bit");
+    REFUSE(v.flags = 0x04u | BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS, "flags has an unknown bit");
+    REFUSE(v.flags = 0x04u | BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS, "flags has an unknown bit");
+    REFUSE(v.flags = 0x04u | BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES, "flags has an unknown bit");
     REFUSE(v.grid_width = 8u, "grid_width");
     REFUSE(v.grid_width = 300u, "grid_width");
     REFUSE(v.grid_depth = 4u, "grid_depth");
@@ -3061,6 +3060,150 @@ static void check_fog_asks(void) {
            "as CLEARS to the bit\n", worst, points);
 }
 
+/* (0.51.0, BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS) sheets of 0.3 to 2 slices' thickness and a thin height fog, at 40 places
+   among the slices: the optical depth in front of an opaque point (behind, within and ahead of the sheet) against
+   quadrature, as a share of the sheet's own. */
+static void check_thin_layers(void) {
+    float view_projection[16];
+    float inverse[16];
+    float position[3];
+    camera(view_projection, position);
+    invert(view_projection, inverse);
+    BTBHVolumeFroxelUniforms u;
+    memset(&u, 0, sizeof(u));
+    memcpy(u.inverse_view_projection, inverse, sizeof(inverse));
+    memcpy(u.view_projection, view_projection, sizeof(u.view_projection));
+    memcpy(u.camera_position, position, sizeof(position));
+    u.grid[0] = 16u;
+    u.grid[1] = 9u;
+    u.grid[2] = 32u;
+    u.controls[1] = 1u;
+    u.depth[0] = 1.0f;
+    u.depth[1] = 33.0f;   /* slices of 1 */
+    u.depth[2] = btbh_volume_curve(1.0f, 33.0f, 0.0f);
+    const uint32_t i = 7u;
+    const uint32_t j = 4u;
+    BTBHVolumeIntegrateUniforms integrate;
+    memset(&integrate, 0, sizeof(integrate));
+    memcpy(integrate.inverse_view_projection, inverse, sizeof(inverse));
+    memcpy(integrate.view_projection, view_projection, sizeof(view_projection));
+    memcpy(integrate.grid, u.grid, sizeof(u.grid));
+    memcpy(integrate.depth, u.depth, sizeof(u.depth));
+    static const char *const names[4] = {"ellipsoid", "box", "gaussian", "height fog"};
+    static const float thicknesses[4] = {0.3f, 0.7f, 1.0f, 2.0f};
+    for (uint32_t shape = 0u; shape < 4u; ++shape) {
+        /* The worst error without the option, with it, and with the one knot of the global-cap variant. */
+        double worst[3] = {0.0, 0.0, 0.0};
+        for (uint32_t thickness = 0u; thickness < 4u; ++thickness) {
+            for (uint32_t phase = 0u; phase < 40u; ++phase) {
+                const float slice = 12.0f + (float)phase / 40.0f;
+                float centre[3];
+                float ahead[3];
+                assert(btbh_volume_froxel_point(inverse, view_projection, u.grid, u.depth, (float)i + 0.5f,
+                    (float)j + 0.5f, slice, centre));
+                assert(btbh_volume_froxel_point(inverse, view_projection, u.grid, u.depth, (float)i + 0.5f,
+                    (float)j + 0.5f, slice + 1.0f, ahead));
+                const float drop = fabsf(ahead[1] - centre[1]);   /* the height a slice of the ray spans */
+                assert(drop > 0.01f);
+                BTBHGPUSceneVolume volume;
+                memset(&volume, 0, sizeof(volume));
+                memcpy(volume.center, centre, sizeof(centre));
+                volume.shape = (uint8_t)(shape < 3u ? shape : 0u);
+                volume.axis_x[0] = 400.0f;
+                volume.axis_y[1] = 0.5f * thicknesses[thickness] * drop;
+                volume.axis_z[2] = 400.0f;
+                volume.density = 0.3f;
+                volume.edge_softness = 0.5f;
+                BTBHVolumeRecord record;
+                btbh_volume_pack_record(&volume, &record);
+                record.info[2] = btbh_volume_box_pack(0u, 0u, 0u);
+                record.info[3] = btbh_volume_box_pack(15u, 8u, 31u);
+                u.grid[3] = shape < 3u ? 1u : 0u;
+                u.height[0] = shape < 3u ? 0.0f : 0.3f;
+                u.height[1] = centre[1] - 0.5f * drop;
+                u.height[2] = 4.0f / (thicknesses[thickness] * drop);
+                /* The truth: the extinction at 4000 points down the ray, up to 3 slices past the centre. */
+                enum { STEPS = 4000 };
+                static double truth[STEPS + 1];
+                const float last = slice + 3.0f;
+                truth[0] = 0.0;
+                for (int step = 0; step < STEPS; ++step) {
+                    float p[3];
+                    assert(btbh_volume_froxel_point(inverse, view_projection, u.grid, u.depth, (float)i + 0.5f,
+                        (float)j + 0.5f, last * ((float)step + 0.5f) / (float)STEPS, p));
+                    float r = 0.0f;
+                    double sigma = shape < 3u ? 0.3 * (double)btbh_volume_shape_weight(&record, p, &r)
+                                              : 0.3 * exp(-(double)u.height[2] * ((double)p[1] - (double)u.height[1]));
+                    truth[step + 1] = truth[step] + sigma * (double)last / (double)STEPS;
+                }
+                float knots[32][3];
+                for (uint32_t option = 0u; option < 2u; ++option) {
+                    u.controls[2] = option == 0u ? 0u : BTBH_VOLUME_CONTROL_THIN;
+                    float depth_to[33];
+                    depth_to[0] = 0.0f;
+                    for (uint32_t k = 0u; k < 32u; ++k) {
+                        float p[3];
+                        BTBHVolumeMedium medium;
+                        assert(btbh_volume_froxel_point(inverse, view_projection, u.grid, u.depth, (float)i + 0.5f,
+                            (float)j + 0.5f, (float)k + 0.5f, p));
+                        btbh_volume_medium_at(&u, &record, i, j, k, p, no_field, NULL, &medium);
+                        btbh_volume_thin_knots(&medium, knots[k]);
+                        assert(knots[k][0] <= knots[k][1] + 1.0e-6f && knots[k][1] <= knots[k][2] + 1.0e-6f);
+                        depth_to[k + 1u] = depth_to[k] + medium.extinction;
+                    }
+                    for (int at = -8; at <= 8; ++at) {
+                        const float q = slice + 0.3f * (float)at;
+                        const float z = btbh_volume_depth_at(u.depth, q / 32.0f);
+                        const double place = (double)q / (double)last * (double)STEPS;
+                        const double exact = truth[(int)place];
+                        const double whole = truth[STEPS];
+                        for (uint32_t knot = 0u; knot < (option == 0u ? 1u : 2u); ++knot) {
+                            float w = 0.0f;
+                            float share = 0.0f;
+                            const uint32_t held = btbh_volume_thin_slice(u.depth, 32u, z);
+                            if (option == 0u) {
+                                btbh_volume_lookup(u.depth, 32u, z, &w, &share);
+                            } else {
+                                const float stored[3] = {knots[held][0], knots[held][1],
+                                    knot == 0u ? knots[held][2] : knots[held][1]};
+                                btbh_volume_lookup_thin(u.depth, 32u, z, knot == 0u ? 1.0f : 2.0f, stored, &w, &share);
+                            }
+                            assert(share == 1.0f);
+                            const float boundary = w * 32.0f + 0.5f;
+                            const uint32_t low = (uint32_t)boundary < 31u ? (uint32_t)boundary : 31u;
+                            const double got = (double)depth_to[low] +
+                                (double)(boundary - (float)low) * (double)(depth_to[low + 1u] - depth_to[low]);
+                            const double error = fabs(got - exact) / whole;
+                            worst[option + knot] = error > worst[option + knot] ? error : worst[option + knot];
+                        }
+                    }
+                }
+            }
+        }
+        printf("thin layers, %s of 0.3 to 2 slices: the optical depth before a point is off by up to %.0f %% of the "
+               "sheet's without the option, %.1f %% with it, %.1f %% with the global cap's one knot\n", names[shape],
+            100.0 * worst[0], 100.0 * worst[1], 100.0 * worst[2]);
+        assert(worst[0] > (shape < 3u ? 3.0 : 0.15));
+        assert(worst[1] < (shape < 3u ? 0.22 : 0.03) && worst[2] < 0.35);
+    }
+    /* Whole froxels: lit at the middle of what the slice holds, and with nothing thin in it as without the option. */
+    u.grid[3] = 0u;
+    u.height[0] = 0.0f;
+    u.global_albedo_density[0] = 0.8f;
+    u.global_albedo_density[3] = 0.2f;
+    u.sky[0] = 1.0f;
+    float plain[2][4];
+    float thin[2][4];
+    u.controls[2] = 0u;
+    btbh_volume_froxel(&u, NULL, i, j, 9u, 1.0f, no_field, NULL, plain[0], plain[1]);
+    u.controls[2] = BTBH_VOLUME_CONTROL_THIN;
+    btbh_volume_froxel(&u, NULL, i, j, 9u, 1.0f, no_field, NULL, thin[0], thin[1]);
+    assert(memcmp(plain, thin, sizeof(plain)) == 0 && plain[0][3] > 0.0f);
+    const float even[3] = {0.25f, 0.5f, 0.75f};
+    assert(btbh_volume_thin_share(0.0f, even) == 0.0f && btbh_volume_thin_share(1.0f, even) == 1.0f &&
+        fabsf(btbh_volume_thin_share(0.6f, even) - 0.6f) < 1.0e-6f);
+}
+
 int main(void) {
     check_fog_asks();
     check_churn();
@@ -3080,6 +3223,7 @@ int main(void) {
     check_global_cap();
     check_global_cap_review();
     check_composite_parity();
+    check_thin_layers();
     printf("volumes test passed\n");
     return 0;
 }

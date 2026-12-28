@@ -2250,8 +2250,9 @@ static void check_refusals(BTBHGPUDevice *device) {
         refuse_lights(&smoke, &wrong, needle);
         refused += 1u;
     }
-    /* The new bits: volume bit 6 without CLEARS, with it a density above 1, volume bit 7, volumes bit 7 (on the
-       setting's NO_TEMPORAL, and with bits 5 and 6: since 0.34.0 bit 6 is PREWARM_SHARES). */
+    /* The new bits: volume bit 6 without CLEARS, with it a density above 1, volume bit 7, volumes bit 2 (on the
+       setting's NO_TEMPORAL, and with bits 5 and 6: since 0.34.0 bit 6 is PREWARM_SHARES, since 0.51.0 bit 7
+       THIN_LAYERS). */
     BTBHGPUSceneVolumes wrong = clear_setting(BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true, 0.5f);
     clear_list[0].flags = BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE;
     refuse_volumes(&smoke, &wrong, "Volume 0: flags has CLEARS_SHARE without CLEARS");
@@ -2268,9 +2269,9 @@ static void check_refusals(BTBHGPUDevice *device) {
     refuse_volumes(&smoke, &wrong, "Volume 1: flags has an unknown bit");
     clear_list[1].flags = BTBH_GPU_SCENE_VOLUME_CLEARS;
     BTBHGPUSceneVolumes flags = wrong;
-    flags.flags |= 0x80u;
+    flags.flags |= 0x04u;
     refuse_volumes(&smoke, &flags, "Volumes: flags has an unknown bit");
-    flags.flags = BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS | BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES | 0x80u;
+    flags.flags = BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS | BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES | 0x04u;
     refuse_volumes(&smoke, &flags, "Volumes: flags has an unknown bit");
     refused += 6u;
     /* (Each kept the shares and the setting it had: the same frame.) */

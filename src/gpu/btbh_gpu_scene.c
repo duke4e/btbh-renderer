@@ -18363,7 +18363,7 @@ static bool btbh_gpu_scene_ensure_volumes(
             : (reactive ? "production_volume_apply_reactive.frag" : "production_volume_apply.frag");
         if (!btbh_gpu_scene_volume_path(post_fragment_shader_path, stem, shader_format, path, report) ||
             !btbh_gpu_scene_volume_apply_pipeline(window, apply_vertex_path, views ? 1u : 0u, path,
-                !grid ? (analytic_churn || analytic_anchor ? 6u : 5u) : (reactive ? 3u : 2u), reactive, shader_format,
+                !grid ? (analytic_churn || analytic_anchor ? 6u : 5u) : (reactive ? 4u : 3u), reactive, shader_format,
                 pipeline, report)) {
             return false;
         }
@@ -18619,6 +18619,7 @@ static void btbh_gpu_scene_pack_volumes(
             u->controls[2] = (no_temporal ? BTBH_VOLUME_CONTROL_NO_TEMPORAL : 0u) |
                 ((setting->flags & BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT) != 0u ? BTBH_VOLUME_CONTROL_GLOBAL_UNLIT : 0u) |
                 (shadow ? BTBH_VOLUME_CONTROL_SHADOW : 0u) |
+                ((setting->flags & BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS) != 0u ? BTBH_VOLUME_CONTROL_THIN : 0u) |
                 (setup->volume_quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_HIGH ? BTBH_VOLUME_CONTROL_FOUR_TAPS : 0u);
             memcpy(u->depth, depth, sizeof(depth));
             memcpy(u->jitter, jitter, sizeof(jitter));
@@ -18685,6 +18686,10 @@ static void btbh_gpu_scene_pack_volumes(
             memcpy(apply->depth, depth, sizeof(depth));
             apply->depth[3] = cap;
             apply->controls[0] = setting->reactive_scale;
+            /* (Since 0.51.0: the slices' profile in this frame's visibility, one knot with the global-cap variant.) */
+            apply->controls[1] = (setting->flags & BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS) == 0u
+                ? 0.0f
+                : (global_cap > 0.0f ? 2.0f : 1.0f);
         } else {
             BTBHVolumeAnalyticUniforms *a = &volumes->analytic_uniforms[view_index];
             SDL_zerop(a);
@@ -19311,7 +19316,13 @@ static bool btbh_gpu_scene_encode_volume_apply(
             samplers[1].sampler = volumes->linear_sampler;
             samplers[2].texture = volumes->views[view_index].local;
             samplers[2].sampler = volumes->linear_sampler;
+            /* (Since 0.51.0: this frame's visibility, the slices' profile, after them: btbh_gpu_scene_finish_volumes makes
+               it the last one after the frame.) */
             sampler_count = reactive ? 3u : 2u;
+            samplers[sampler_count].texture =
+                volumes->views[view_index].visibility[1u - volumes->views[view_index].visibility_index];
+            samplers[sampler_count].sampler = volumes->linear_sampler;
+            sampler_count += 1u;
         } else {
             for (uint32_t field = 0u; field < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++field) {
                 samplers[1u + field * 2u].texture =

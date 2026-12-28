@@ -39,6 +39,11 @@
 // global medium and the local volumes take local_light_scale alone), and a clearing thins by its share, its record's
 // density (1 for CLEARS alone). No new slot or block. Without the define this source is what it was, to the byte.
 
+// (Since 0.51.0) with VOLUME_CONTROL_THIN (BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS) the height fog and the local volumes are
+// taken as their average over the slice instead of at its middle, the light at the middle of what the slice holds, and
+// the share of the slice's extinction gathered by its quarters goes to visibility_output.gba, which the apply pass reads
+// (the global-cap variant has a alone left: the share gathered by the half).
+
 #ifndef BTBH_VOLUME_GLOBAL_CAP
 #define BTBH_VOLUME_GLOBAL_CAP 0
 #endif
@@ -248,6 +253,11 @@ struct VolumeMedium
     // The global medium's share of the extinction.
     float global_extinction;
 #endif
+    // (Since 0.51.0, VOLUME_CONTROL_THIN) the extinction taken over the slice (the height fog's, the local volumes'), its
+    // parts gathered by the slice's quarters and its moment (times the way through the slice, 0..1).
+    float thin_extinction;
+    float3 thin_knots;
+    float thin_moment;
 };
 
 void volume_medium_add(inout VolumeMedium medium, float sigma, float3 albedo, float g, float3 emission,
@@ -275,7 +285,82 @@ void volume_medium_add(inout VolumeMedium medium, float sigma, float3 albedo, fl
     medium.phase_sum += weight * g;
 }
 
-VolumeMedium volume_medium_at(uint3 froxel, float3 p)
+// (Since 0.51.0) a volume over a slice, from start on along way (the whole slice): its average weight, that times its
+// average r, its weight's moment and the parts of the average gathered by the slice's quarters. The part of the slice
+// inside the shape is cut in VOLUME_THIN_STEPS, each taken at its middle and shared out over the quarters it spans, so a
+// sheet far thinner than the slice counts in full (btbh_volume_thin_weight).
+struct VolumeThin
+{
+    float weight;
+    float weight_r;
+    float moment;
+    float3 knots;
+};
+
+VolumeThin volume_thin_weight(VolumeRecord record, float3 start, float3 way)
+{
+    VolumeThin thin;
+    thin.weight = 0.0f;
+    thin.weight_r = 0.0f;
+    thin.moment = 0.0f;
+    thin.knots = 0.0f;
+    const float3 d = start - record.center_density.xyz;
+    const float3 a = float3(dot(record.inverse_x.xyz, d), dot(record.inverse_y.xyz, d), dot(record.inverse_z.xyz, d));
+    const float3 b = float3(dot(record.inverse_x.xyz, way), dot(record.inverse_y.xyz, way),
+        dot(record.inverse_z.xyz, way));
+    float t0 = 0.0f;
+    float t1 = 1.0f;
+    if (record.info.x == VOLUME_SHAPE_BOX)
+    {
+        [unroll]
+        for (uint axis = 0u; axis < 3u; ++axis)
+        {
+            if (abs(b[axis]) > 0.0000001f)
+            {
+                const float u0 = (-1.0f - a[axis]) / b[axis];
+                const float u1 = (1.0f - a[axis]) / b[axis];
+                t0 = max(t0, min(u0, u1));
+                t1 = min(t1, max(u0, u1));
+            }
+            else if (abs(a[axis]) >= 1.0f)
+            {
+                t1 = -1.0f;
+            }
+        }
+    }
+    else
+    {
+        const float bb = dot(b, b);
+        const float ab = dot(a, b);
+        const float root = ab * ab - bb * (dot(a, a) - 1.0f);
+        if (!(bb > 0.0f) || root <= 0.0f)
+        {
+            return thin;
+        }
+        t0 = max(t0, (-ab - sqrt(root)) / bb);
+        t1 = min(t1, (-ab + sqrt(root)) / bb);
+    }
+    const float step = (t1 - t0) / (float)VOLUME_THIN_STEPS;
+    if (!(step > 0.0f))
+    {
+        return thin;
+    }
+    [loop]
+    for (uint index = 0u; index < VOLUME_THIN_STEPS; ++index)
+    {
+        const float from = t0 + step * (float)index;
+        const float t = from + 0.5f * step;
+        float r;
+        const float w = volume_shape_weight(record, start + way * t, r) * step;
+        thin.weight += w;
+        thin.weight_r += w * r;
+        thin.moment += w * t;
+        thin.knots += w * saturate((float3(0.25f, 0.5f, 0.75f) - from) / step);
+    }
+    return thin;
+}
+
+VolumeMedium volume_medium_at(uint3 froxel, float3 p, bool thin_layers)
 {
     VolumeMedium medium;
     medium.extinction = 0.0f;
@@ -288,6 +373,20 @@ VolumeMedium volume_medium_at(uint3 froxel, float3 p)
 #if BTBH_VOLUME_GLOBAL_CAP
     medium.global_extinction = 0.0f;
 #endif
+    medium.thin_extinction = 0.0f;
+    medium.thin_knots = 0.0f;
+    medium.thin_moment = 0.0f;
+    float3 slice_start = 0.0f;
+    float3 slice_way = 0.0f;
+    [branch]
+    if (thin_layers)
+    {
+        const float2 column = float2(froxel.xy) + 0.5f;
+        slice_start = volume_froxel_point(inverse_view_projection, view_projection, grid.xyz, depth,
+            float3(column, (float)froxel.z));
+        slice_way = volume_froxel_point(inverse_view_projection, view_projection, grid.xyz, depth,
+            float3(column, (float)froxel.z + 1.0f)) - slice_start;
+    }
     const uint octaves = controls.y;
     const uint first = controls.x;
     const uint count = grid.w;
@@ -320,7 +419,19 @@ VolumeMedium volume_medium_at(uint3 froxel, float3 p)
     }
     const bool global_lit = (controls.z & VOLUME_CONTROL_GLOBAL_UNLIT) == 0u;
     float global = global_albedo_density.w;
-    if (height.x > 0.0f)
+    float global_thin = 0.0f;
+    float3 global_knots = 0.0f;
+    [branch]
+    if (height.x > 0.0f && thin_layers)
+    {
+        // (Since 0.51.0: the height fog's average over the slice, and its parts by the quarters.)
+        global_thin = volume_height_integral(height, slice_start.y, slice_way.y, 1.0f);
+        global_knots = float3(volume_height_integral(height, slice_start.y, slice_way.y, 0.25f),
+            volume_height_integral(height, slice_start.y, slice_way.y, 0.5f),
+            volume_height_integral(height, slice_start.y, slice_way.y, 0.75f));
+        global += global_thin;
+    }
+    else if (height.x > 0.0f)
     {
         global += height.x * exp(min(-height.z * (p.y - height.y), VOLUME_HEIGHT_EXPONENT_LIMIT));
     }
@@ -328,8 +439,15 @@ VolumeMedium volume_medium_at(uint3 froxel, float3 p)
     [branch]
     if (height.w > 0.0f || scales.w > 0.0f)
     {
-        global *= volume_haze_factor(height.w, scales.w, mul(view_projection, float4(p, 1.0f)).w);
+        const float haze = volume_haze_factor(height.w, scales.w, mul(view_projection, float4(p, 1.0f)).w);
+        global *= haze;
+        global_thin *= haze;
+        global_knots *= haze;
     }
+    // (The height fog's moment from its parts: a quarter's at its middle.)
+    medium.thin_extinction = global_thin * clear;
+    medium.thin_knots = global_knots * clear;
+    medium.thin_moment = clear * (0.875f * global_thin - 0.25f * (global_knots.x + global_knots.y + global_knots.z));
     volume_medium_add(medium, global * clear, global_albedo_density.xyz, global_emission_g.w,
         global_emission_g.xyz, 1.0f, global_lit, true);
 #if BTBH_VOLUME_GLOBAL_CAP
@@ -426,17 +544,36 @@ VolumeMedium volume_medium_at(uint3 froxel, float3 p)
             continue;
         }
         float r;
-        const float w = volume_shape_weight(record, p, r);
+        float w;
+        float3 noise_point = p;
+        VolumeThin thin;
+        thin.weight = 0.0f;
+        thin.weight_r = 0.0f;
+        thin.moment = 0.0f;
+        thin.knots = 0.0f;
+        [branch]
+        if (thin_layers)
+        {
+            // (Since 0.51.0: the volume's average over the slice, its noise at the middle of what the slice holds.)
+            thin = volume_thin_weight(record, slice_start, slice_way);
+            w = thin.weight;
+            r = w > 0.0f ? thin.weight_r / w : 0.0f;
+            noise_point = w > 0.0f ? slice_start + slice_way * (thin.moment / w) : p;
+        }
+        else
+        {
+            w = volume_shape_weight(record, p, r);
+        }
         if (w <= 0.0f)
         {
             continue;
         }
 #if BTBH_VOLUME_CHURN
         const float noise = volume_churn_noise_factor((record.info.y & VOLUME_FLAG_CHURN) != 0u, record.inverse_y.w,
-            record.inverse_z.w, record.noise_light.xyz, p, octaves);
+            record.inverse_z.w, record.noise_light.xyz, noise_point, octaves);
 #else
-        const float noise = volume_noise_factor(record.inverse_y.w, record.inverse_z.w, record.noise_light.xyz, p,
-            octaves);
+        const float noise = volume_noise_factor(record.inverse_y.w, record.inverse_z.w, record.noise_light.xyz,
+            noise_point, octaves);
 #endif
         const float sigma = record.center_density.w * w * noise;
         if (sigma <= 0.0f)
@@ -448,6 +585,10 @@ VolumeMedium volume_medium_at(uint3 froxel, float3 p)
             record.noise_light.w, (record.info.y & VOLUME_FLAG_UNLIT) == 0u,
             (record.info.y & VOLUME_FLAG_NO_LOCAL_LIGHTS) == 0u);
         medium.local_extinction += sigma;
+        const float thin_scale = record.center_density.w * noise;
+        medium.thin_extinction += thin_scale * thin.weight;
+        medium.thin_knots += thin_scale * thin.knots;
+        medium.thin_moment += thin_scale * thin.moment;
     }
     return medium;
 }
@@ -652,16 +793,36 @@ void volume_lit_global(VolumeMedium medium, float3 p, float3 view, float sun_vis
 }
 #endif
 
-[numthreads(4, 4, 4)]
-void main(uint3 id : SV_DispatchThreadID)
+// (Since 0.51.0) the shares of the medium's extinction gathered by the slice's quarters, what isn't taken over the slice
+// even in it (btbh_volume_thin_knots).
+float3 volume_thin_knots(VolumeMedium medium)
 {
-    if (any(id >= grid.xyz))
+    const float3 even = float3(0.25f, 0.5f, 0.75f);
+    if (!(medium.extinction > VOLUME_EMPTY))
     {
-        return;
+        return even;
     }
+    const float rest = max(medium.extinction - medium.thin_extinction, 0.0f);
+    return saturate((medium.thin_knots + rest * even) / medium.extinction);
+}
+
+// One froxel. thin_layers is a literal at each call (main), so that the path without it is the pass from before 0.51.0:
+// one path for both, asking as it went, cost a frame without the option a quarter more of this pass.
+void volume_froxel(uint3 id, bool thin_layers)
+{
     const float3 centre = volume_froxel_point(inverse_view_projection, view_projection, grid.xyz, depth,
         float3(id) + 0.5f);
-    const VolumeMedium medium = volume_medium_at(id, centre);
+    const VolumeMedium medium = volume_medium_at(id, centre, thin_layers);
+    // (Since 0.51.0 with VOLUME_CONTROL_THIN: lit at the middle of what the slice holds.)
+    float3 lit_point = centre;
+    [branch]
+    if (thin_layers && medium.extinction > VOLUME_EMPTY)
+    {
+        const float rest = max(medium.extinction - medium.thin_extinction, 0.0f);
+        const float middle = saturate((medium.thin_moment + 0.5f * rest) / medium.extinction);
+        lit_point = volume_froxel_point(inverse_view_projection, view_projection, grid.xyz, depth,
+            float3(float2(id.xy) + 0.5f, (float)id.z + middle));
+    }
     // The sun map's share, read at a point jittered within the froxel (none with VOLUME_CONTROL_NO_TEMPORAL) and blended
     // with the last frame's at this point.
     float visibility = 1.0f;
@@ -691,10 +852,10 @@ void main(uint3 id : SV_DispatchThreadID)
     [branch]
     if (medium.extinction > VOLUME_EMPTY && any(medium.scatter > 0.0f))
     {
-        const float3 to_eye = camera_position.xyz - centre;
+        const float3 to_eye = camera_position.xyz - lit_point;
         const float to_eye_length = length(to_eye);
         const float3 view = to_eye_length > 0.000001f ? to_eye / to_eye_length : float3(0.0f, 1.0f, 0.0f);
-        volume_lit_global(medium, centre, view, visibility, lit, lit_global);
+        volume_lit_global(medium, lit_point, view, visibility, lit, lit_global);
     }
     // Without the global medium the froxel is stored as without the variant. With it, scatter holds the whole source
     // per unit extinction (the emission folded into the light) and emission the global medium's colour (its source
@@ -727,10 +888,10 @@ void main(uint3 id : SV_DispatchThreadID)
     [branch]
     if (medium.extinction > VOLUME_EMPTY && any(medium.scatter > 0.0f))
     {
-        const float3 to_eye = camera_position.xyz - centre;
+        const float3 to_eye = camera_position.xyz - lit_point;
         const float to_eye_length = length(to_eye);
         const float3 view = to_eye_length > 0.000001f ? to_eye / to_eye_length : float3(0.0f, 1.0f, 0.0f);
-        lit = volume_lit(medium, centre, view, visibility);
+        lit = volume_lit(medium, lit_point, view, visibility);
     }
     // (Since 0.19.1 within half float's range: a light scale can't write Inf into the grid.)
     scatter_output[id] = float4(min(lit, VOLUME_LIGHT_LIMIT), medium.extinction);
@@ -745,8 +906,26 @@ void main(uint3 id : SV_DispatchThreadID)
         kept = saturate(visibility + ((float)(hash >> 8) * (1.0f / 16777216.0f) - 0.5f) * (1.0f / 255.0f));
     }
 #if BTBH_VOLUME_GLOBAL_CAP
-    visibility_output[id] = float4(kept, local_share, folded, 1.0f);
+    visibility_output[id] = float4(kept, local_share, folded, thin_layers ? volume_thin_knots(medium).y : 1.0f);
 #else
-    visibility_output[id] = float4(kept, 0.0f, 0.0f, 1.0f);
+    visibility_output[id] = float4(kept, thin_layers ? volume_thin_knots(medium) : float3(0.0f, 0.0f, 1.0f));
 #endif
+}
+
+[numthreads(4, 4, 4)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= grid.xyz))
+    {
+        return;
+    }
+    [branch]
+    if ((controls.z & VOLUME_CONTROL_THIN) != 0u)
+    {
+        volume_froxel(id, true);
+    }
+    else
+    {
+        volume_froxel(id, false);
+    }
 }

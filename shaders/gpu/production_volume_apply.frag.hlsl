@@ -18,6 +18,12 @@ SamplerState integrated_sampler : register(s1, space2);
 #if BTBH_VOLUME_REACTIVE
 Texture3D<float4> local_texture : register(t2, space2);
 SamplerState local_sampler : register(s2, space2);
+// (Since 0.51.0) the froxel pass's visibility this frame: gba the slices' profile (read with controls.y above 0).
+Texture3D<float4> profile_texture : register(t3, space2);
+SamplerState profile_sampler : register(s3, space2);
+#else
+Texture3D<float4> profile_texture : register(t2, space2);
+SamplerState profile_sampler : register(s2, space2);
 #endif
 
 // btbh_gpu_volumes.h's BTBHVolumeApplyUniforms.
@@ -27,7 +33,8 @@ cbuffer ApplyUniforms : register(b0, space3)
     uint4 grid;
     // near, far, the slice curve's constant, the opacity cap
     float4 depth;
-    // x the reactive mask's scale
+    // x the reactive mask's scale; y (since 0.51.0) the slices' profile (BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS): 0 none, 1 the
+    // shares by a slice's quarters in profile_texture.gba, 2 the share by its half in a
     float4 controls;
     // The pixels this view's apply owns (btbh_volume_owner_keeps): the first and the second view's halves as planes
     // (a u + b v + c, their clips in output pixels at the pixel's uv), w of the first the view's index, w of the second 1
@@ -66,7 +73,19 @@ FragmentOutput main(FragmentInput input)
         z = abs(1.0f / world.w);
     }
     const float slices = (float)grid.z;
-    const float q = clamp(volume_slice_of(depth, z) * slices, 0.0f, slices);
+    float q = clamp(volume_slice_of(depth, z) * slices, 0.0f, slices);
+    [branch]
+    if (controls.y > 0.5f)
+    {
+        // (Since 0.51.0: how much of its slice's media lies in front of the pixel, instead of how much of its depth.)
+        const float slice = min(floor(q), slices - 1.0f);
+        const float3 stored =
+            profile_texture.SampleLevel(profile_sampler, float3(uv, (slice + 0.5f) / slices), 0.0f).gba;
+        const float3 knots = controls.y > 1.5f
+            ? float3(0.5f * stored.z, stored.z, 0.5f + 0.5f * stored.z)
+            : stored;
+        q = slice + volume_thin_share(q - slice, knots);
+    }
     const float w = (max(q, 1.0f) - 0.5f) / slices;
     const float share = min(q, 1.0f);
     const float4 fetched = integrated_texture.SampleLevel(integrated_sampler, float3(uv, w), 0.0f);

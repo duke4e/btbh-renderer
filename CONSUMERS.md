@@ -78,7 +78,7 @@ on, from here: `SURFACE_FX_CARD`, `SURFACE_LIT_PARTICLE` with its shadow, `SURFA
 `SURFACE_DISSOLVE`; a cover layer; the world detail table on its baked ground; water flow; the wetness with
 `set_wet_ground`; distortion; the scene prewarm and `btbh_gpu_model_prepare_memory`; the Neutral tonemap in place of
 ACES. Not used: the radiance cascades, effect volumes and HDR output. Wanted: thin mist over water and in hollows, which
-falls into one or two of the volumes' slices and shows as bands. Its own account: `docs/v2/napredak/renderer-050.md`.
+falls into one or two of the volumes' slices and shows as bands (0.51.0's `THIN_LAYERS`). Its own account: `docs/v2/napredak/renderer-050.md`.
 
 **Be The Bullet Hell v2** (`v2/crates/v2-platform/src/gpu.rs`, bindgen; it took over CHIMERA's sys crate):
 instanced model batches with vertex colours, one albedo/normal/ORM set per batch (kit detail maps since BTBH
@@ -765,6 +765,12 @@ often as it likes: `ground_darkening` 0.1, `puddle_darkening` 0.85 to 0.9 and `m
 with `surface_wetness` up to 1 again. The storm's light then leaves no white street, and lamps, fires and the
 screen-space reflections stay in it. For shallower rain rings lower `BTBHGPUSceneLighting.rain` (0.2 instead of 0.7);
 that works with every version. Without the call every frame is as before; CHIMERA, v1 and Tyrian3D need only a rebuild.
+
+In 0.51.0 (`v0.51.0`, 2026-12-28; the volumes' froxel and apply shader files change): thin media without bands
+(`BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS` on `BTBHGPUSceneVolumes.flags`, `BTBH_GPU_SCENE_HAS_VOLUME_THIN_LAYERS`). For
+CHIMERA: set the flag whenever its mist boxes or height fog are in the setting, and nothing else changes; its three watery
+maps draw without stripes with it. For v2: worth trying where its ground fog is a height fog or a local volume; its
+fields (slabs) don't take it. Without the flag every frame is as before; v1 and Tyrian3D need only a rebuild.
 
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031

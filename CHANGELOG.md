@@ -6,6 +6,32 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.51.0] — 2026-12-28
+
+0.51.0: thin mist without bands in the lit volumes, as an option asked for by CHIMERA, whose mist over water, 4 m thick,
+showed as horizontal stripes.
+
+- **`BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS`** (a flag of `BTBHGPUSceneVolumes`, 128; `BTBH_GPU_SCENE_HAS_VOLUME_THIN_LAYERS`),
+  from `QUALITY_LOW` up. The grid took a medium at each slice's middle and spread it evenly over the slice, so a sheet
+  about as thin as a slice came and went with where it fell among them. With the flag:
+  - the height fog and each local volume are taken as their average over the slice, however thin they are;
+  - a pixel takes the share of its slice's media that lies in front of it.
+- In CHIMERA (its main `f6538d8a` built with this, 1600 x 900, 110 m across), the ripple of the mist from row to row falls
+  from 0.97 to 0.19 levels on Glasswater Fords, 0.22 to 0.06 on Ebbwater Cantorium and 1.31 to 0.31 on Frozen Mere, at
+  the same mean strength. Without the flag its pictures are 0.50.0's, but for what two runs of one build differ by.
+- Against quadrature, sheets of 0.3 to 2 slices at 40 places among them: what lies in front of a point is off by up to
+  344 % of the sheet without the flag and 9 % with it (a Gaussian 713 and 20 %, a thin height fog 18 and 1.3 %).
+- It needs no more memory, pipelines or shader files, and may change every frame.
+- Not covered: the fields and the clearings are still taken at the slice's middle, and an `IN_VOLUMES` batch takes the
+  averages but not the shares within a slice. With `MAXIMUM_OPACITY_GLOBAL` capping, one share is kept a slice instead of
+  three (off by up to 32 %).
+- Cost, at 3840 x 2160 with 24 local volumes (RTX 3070 Ti): about 0.05 ms at LOW and 0.2 ms at HIGH with the flag.
+  Without it about 0.04 ms at HIGH, for the froxel pass's second path. Not measured on a phone.
+- Twelve compiled shader files change (`production_volume_froxel*.comp`, `production_volume_apply*.frag`), and the apply
+  pass binds one more texture: ship the shaders with the library.
+- `btbh_gpu_volumes_test` and `btbh_gpu_volumes_smoke` check it; `btbh_gpu_volumes_bench` times it
+  (`BTBH_VOLUMES_BENCH_THIN`).
+
 ## [0.50.0] — 2026-12-25
 
 0.50.0: wet ground that is dark and doesn't mirror the sky, as an option asked for by Be The Bullet Hell v2, whose

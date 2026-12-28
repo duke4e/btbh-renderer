@@ -70,6 +70,9 @@
  * with pair the "off" configurations draw the same volumes without the bit. Either pair alone, not with
  * BTBH_VOLUMES_BENCH_ANCHOR's or BTBH_VOLUMES_BENCH_GLOBAL_CAP's.
  *
+ * BTBH_VOLUMES_BENCH_THIN=[pair] (0.51.0) sets BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS; with pair the "off" configurations
+ * draw the same volumes without it (not with the pairs above).
+ *
  * BTBH_VOLUMES_BENCH_BLOOM (set) turns bloom on, as v2's presets have it.
  * BTBH_VOLUMES_BENCH_UPSCALE=fsr3 runs FSR 3 at the frame's size (render scale 1; two views run FSR 1), as Be The Bullet
  * Hell v2's 4K High does, with the volumes' reactive mask.
@@ -1083,6 +1086,14 @@ int main(void) {
             ? (scene.churn_whole ? "the churn at a whole turn" : "the churn at 0.04 turns a second")
             : "no churn", slab_text != NULL ? ", the mist over the anchor" : "",
             pair ? ", \"off\" the same volumes without them" : "");
+    }
+    /* (0.51.0: thin layers, alone or paired with the same volumes without them.) */
+    const char *thin_text = SDL_getenv("BTBH_VOLUMES_BENCH_THIN");
+    if (thin_text != NULL) {
+        scene.base_volumes = *volumes;
+        scene.base_set = strstr(thin_text, "pair") != NULL;
+        volumes->flags |= BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS;
+        printf("BENCH thin layers%s\n", scene.base_set ? ", \"off\" the same volumes without them" : "");
     }
     printf("BENCH volumes: maximum_opacity %.3f, flags 0x%02x%s%s\n", (double)volumes->maximum_opacity,
         (unsigned)volumes->flags, scene.base_set ? (churn_text != NULL || slab_text != NULL

@@ -20,6 +20,9 @@
 #define VOLUME_CONTROL_GLOBAL_UNLIT 2u
 #define VOLUME_CONTROL_SHADOW 4u
 #define VOLUME_CONTROL_FOUR_TAPS 8u
+// (Since 0.51.0) BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS.
+#define VOLUME_CONTROL_THIN 16u
+#define VOLUME_THIN_STEPS 8u
 #define VOLUME_BOX_BITS 10u
 #define VOLUME_BOX_MASK 1023u
 #define VOLUME_HEIGHT_EXPONENT_LIMIT 30.0f
@@ -482,6 +485,22 @@ bool volume_owner_keeps(float4 first, float4 second, float2 uv)
     }
     const float b = second.x * uv.x + second.y * uv.y + second.z;
     return first.w < 0.5f ? a >= b : b > a;
+}
+
+// (Since 0.51.0, BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS) where in slice k's share of the media a point f (0..1) of the way
+// through the slice lies: knots, the shares gathered by its quarters, joined by straight lines (btbh_volume_thin_share).
+float volume_thin_share(float f, float3 knots)
+{
+    const float x = saturate(f) * 4.0f;
+    if (x < 1.0f)
+    {
+        return knots.x * x;
+    }
+    if (x < 2.0f)
+    {
+        return lerp(knots.x, knots.y, x - 1.0f);
+    }
+    return x < 3.0f ? lerp(knots.y, knots.z, x - 2.0f) : lerp(knots.z, 1.0f, x - 3.0f);
 }
 
 // The opacity cap: (S, T) scaled so that 1 - T is at most cap.

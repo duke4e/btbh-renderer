@@ -17,6 +17,9 @@
  *   picture against the opaque picture times T plus S read from the read-back grid as the apply pass reads it.
  * - The field's blend: write_blend 0, 0.5 and 1 move the extinction from the previous write's to the current's.
  * - QUALITY_MEDIUM and HIGH grids' sizes, and a HIGH grid's froxels (four shadow taps, three octaves) against the CPU.
+ * - (0.51.0) BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS: the same case at LOW, HIGH and with the global medium's own cap against
+ *   the reference, the slices' profile in the visibility's g, b and a too; and a sheet of mist thinner than the slices
+ *   over the ground against quadrature, without the option (its bands) and with it.
  * - QUALITY_ANALYTIC: every pixel against btbh_volume_analytic.
  * - The sun's shadow: a plate over the ground; under it the froxels' light is the sky's alone, beside it the sun's too.
  * - Scene views: two cameras split down the middle, each view's grid against its own CPU reference, each half of the
@@ -902,6 +905,7 @@ typedef struct Grid {
     float *emission;
     float *integrated;
     float *local;
+    float *visibility;   /* (0.51.0) the sun's share, and the slices' profile with THIN_LAYERS */
 } Grid;
 
 static Grid read_grid(SmokeWindow *smoke, uint32_t view) {
@@ -917,6 +921,8 @@ static Grid read_grid(SmokeWindow *smoke, uint32_t view) {
     grid.emission = read_halves(smoke->window, emission, grid.size[0], grid.size[1], grid.size[2]);
     grid.integrated = read_halves(smoke->window, integrated, grid.size[0], grid.size[1], grid.size[2]);
     grid.local = read_unorm(smoke->window, local, grid.size[0], grid.size[1], grid.size[2]);
+    grid.visibility = read_unorm(smoke->window, btbh_gpu_window_scene_volume_visibility(smoke->window, view),
+        grid.size[0], grid.size[1], grid.size[2]);
     return grid;
 }
 
@@ -925,6 +931,7 @@ static void free_grid(Grid *grid) {
     free(grid->emission);
     free(grid->integrated);
     free(grid->local);
+    free(grid->visibility);
 }
 
 static size_t texel_index(const uint32_t size[3], uint32_t i, uint32_t j, uint32_t k) {
@@ -963,6 +970,8 @@ static Grid check_grid(SmokeWindow *smoke, uint32_t view, FieldContext *fields, 
         assert(texture != NULL);
         shares_read = read_unorm(smoke->window, texture, grid.size[0], grid.size[1], grid.size[2]);
     }
+    const bool thin_layers = (u->controls[2] & BTBH_VOLUME_CONTROL_THIN) != 0u;
+    Errors profile = {0.0, 0u, 0u};
     Errors shares = {0.0, 0u, 0u};
     uint32_t shared = 0u;
     Errors light = {0.0, 0u, 0u};
@@ -1002,6 +1011,19 @@ static Grid check_grid(SmokeWindow *smoke, uint32_t view, FieldContext *fields, 
                 compare_value(&extinction, grid.scatter[at + 3u], history[3], 0.02f, 2.0e-4f, 0.02f);
                 compare_value(&extinction, grid.emission[at + 3u], emitted[3], 0.02f, 2.0e-4f, 0.02f);
                 nonempty += history[3] > 0.0f ? 1u : 0u;
+                /* (0.51.0: the slices' profile, by the quarters, or by the half in a with the global cap; without the
+                   option what the passes before it wrote.) */
+                float knots[3] = {0.0f, 0.0f, 1.0f};
+                if (thin_layers) {
+                    BTBHVolumeMedium medium;
+                    btbh_volume_medium_at(u, records, i, j, k, p, field_read, fields, &medium);
+                    btbh_volume_thin_knots(&medium, knots);
+                }
+                for (size_t knot = global_cap ? 2u : 0u; knot < 3u; ++knot) {
+                    const float expected = global_cap && thin_layers ? knots[1] : knots[knot];
+                    compare_value(&profile, grid.visibility[at + 1u + knot], expected, 0.0f,
+                        thin_layers ? 2.5f / 255.0f : 0.0f, 1.0f);
+                }
             }
         }
     }
@@ -1065,6 +1087,11 @@ static Grid check_grid(SmokeWindow *smoke, uint32_t view, FieldContext *fields, 
     assert(emission.outliers <= emission.compared / 500u);
     assert(integrated.outliers == 0u);
     assert(nonempty > 0u);
+    if (thin_layers) {
+        printf("%s: the slices' profile worst %.2f of 2.5 levels (%u outliers of %u)\n", name, profile.worst,
+            profile.outliers, profile.compared);
+    }
+    assert(profile.outliers <= (thin_layers ? profile.compared / 200u : 0u));
     return grid;
 }
 
@@ -1135,7 +1162,15 @@ static void check_apply(SmokeWindow *smoke, const float *opaque, const float *pi
             if (grid != NULL) {
                 float w = 0.0f;
                 float share = 0.0f;
-                btbh_volume_lookup(apply->depth, grid->size[2], z, &w, &share);
+                if (apply->controls[1] > 0.5f) {
+                    float stored[4];
+                    const uint32_t slice = btbh_volume_thin_slice(apply->depth, grid->size[2], z);
+                    sample_grid(grid, grid->visibility, ((float)x + 0.5f) / (float)WIDTH,
+                        ((float)y + 0.5f) / (float)HEIGHT, ((float)slice + 0.5f) / (float)grid->size[2], stored);
+                    btbh_volume_lookup_thin(apply->depth, grid->size[2], z, apply->controls[1], &stored[1], &w, &share);
+                } else {
+                    btbh_volume_lookup(apply->depth, grid->size[2], z, &w, &share);
+                }
                 float fetched[4];
                 sample_grid(grid, grid->integrated, ((float)x + 0.5f) / (float)WIDTH, ((float)y + 0.5f) / (float)HEIGHT,
                     w, fetched);
@@ -3967,7 +4002,15 @@ static float *ground_media(SmokeWindow *smoke, const Grid *grid, const SmokeCame
             if (grid != NULL) {
                 float w = 0.0f;
                 float share = 0.0f;
-                btbh_volume_lookup(apply->depth, grid->size[2], z, &w, &share);
+                if (apply->controls[1] > 0.5f) {
+                    float stored[4];
+                    const uint32_t slice = btbh_volume_thin_slice(apply->depth, grid->size[2], z);
+                    sample_grid(grid, grid->visibility, ((float)x + 0.5f) / (float)WIDTH,
+                        ((float)y + 0.5f) / (float)HEIGHT, ((float)slice + 0.5f) / (float)grid->size[2], stored);
+                    btbh_volume_lookup_thin(apply->depth, grid->size[2], z, apply->controls[1], &stored[1], &w, &share);
+                } else {
+                    btbh_volume_lookup(apply->depth, grid->size[2], z, &w, &share);
+                }
                 float fetched[4];
                 sample_grid(grid, grid->integrated, ((float)x + 0.5f) / (float)WIDTH, ((float)y + 0.5f) / (float)HEIGHT,
                     w, fetched);
@@ -5187,6 +5230,102 @@ static void check_fallbacks(BTBHGPUDevice *device, SmokeWindow *smoke) {
            "volumes alone there run no pass and still say DEVICE, nothing at all says EMPTY\n");
 }
 
+/* (0.51.0, BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS) the grid case with the option against the reference, at LOW, at HIGH and
+   with the global medium capping on its own; and a sheet of mist over the ground, thinner than the slices: down the
+   screen its opacity must run without stripes. */
+static void check_thin_layers(SmokeWindow *smoke, FieldTexture *current, FieldTexture *previous) {
+    Params params = params_default();
+    params.local_lights = true;
+    BTBHGPUSceneReport report;
+    set_volumes(smoke, NULL);
+    uint8_t *frame = frame_pixels(smoke, &params, &report);
+    float *opaque = read_hdr(smoke);
+    free(frame);
+    const SmokeCamera camera = camera_of(0.0f, WIDTH, HEIGHT, false);
+    FieldContext fields;
+    memset(&fields, 0, sizeof(fields));
+    fields.textures[0][0] = current;
+    fields.textures[0][1] = previous;
+    static const char *const names[3] = {"thin layers (LOW)", "thin layers (HIGH)", "thin layers (global cap)"};
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        case_extra_flags = (uint8_t)(BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS |
+            (index == 2u ? BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL : 0u));
+        case_maximum_opacity = index == 2u ? 0.25f : 0.0f;
+        GridCase grid;
+        grid_case(&grid, current, previous,
+            index == 1u ? BTBH_GPU_SCENE_VOLUME_QUALITY_HIGH : BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+        set_volumes(smoke, &grid.volumes);
+        frame = frame_pixels(smoke, &params, &report);
+        float *picture = read_hdr(smoke);
+        free(frame);
+        Grid read = check_grid(smoke, 0u, &fields, sun_clear, names[index]);
+        check_apply(smoke, opaque, picture, &read, &camera, 0u, 0u, WIDTH, &fields, names[index]);
+        free_grid(&read);
+        free(picture);
+    }
+    case_extra_flags = 0u;
+    case_maximum_opacity = 0.0f;
+    /* The mist: a box 0.5 thick over the ground, black, so that the picture is the ground times T. */
+    double worst[2] = {0.0, 0.0};
+    for (uint32_t option = 0u; option < 2u; ++option) {
+        BTBHGPUSceneVolume mist;
+        memset(&mist, 0, sizeof(mist));
+        mist.shape = BTBH_GPU_SCENE_VOLUME_BOX;
+        mist.flags = BTBH_GPU_SCENE_VOLUME_UNLIT;
+        mist.center[1] = 0.25f;
+        mist.axis_x[0] = 200.0f;
+        mist.axis_y[1] = 0.25f;
+        mist.axis_z[2] = 200.0f;
+        mist.density = 0.5f;
+        mist.edge_softness = 0.4f;
+        BTBHGPUSceneVolumes volumes;
+        memset(&volumes, 0, sizeof(volumes));
+        volumes.quality = BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
+        volumes.flags = (uint8_t)(BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL |
+            (option != 0u ? BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS : 0u));
+        volumes.near_distance = 1.0f;
+        volumes.far_distance = 40.0f;
+        volumes.volume_count = 1u;
+        volumes.volumes = &mist;
+        set_volumes(smoke, &volumes);
+        frame = frame_pixels(smoke, &params, &report);
+        float *picture = read_hdr(smoke);
+        free(frame);
+        BTBHVolumeRecord record;
+        btbh_volume_pack_record(&mist, &record);
+        for (uint32_t y = 0u; y < HEIGHT; ++y) {
+            const uint32_t x = WIDTH / 2u;
+            float point[3];
+            float z = 0.0f;
+            assert(ground_hit(&camera, (float)x + 0.5f, (float)y + 0.5f, point, &z));
+            double depth = 0.0;
+            float way[3] = {point[0] - camera.position[0], point[1] - camera.position[1],
+                point[2] - camera.position[2]};
+            const double length = sqrt((double)btbh_volume_dot3(way, way));
+            for (uint32_t step = 0u; step < 2000u; ++step) {
+                const float t = ((float)step + 0.5f) / 2000.0f;
+                const float p[3] = {camera.position[0] + way[0] * t, camera.position[1] + way[1] * t,
+                    camera.position[2] + way[2] * t};
+                float r = 0.0f;
+                depth += (double)btbh_volume_shape_weight(&record, p, &r) * 0.5 * length / 2000.0;
+            }
+            const size_t at = ((size_t)y * WIDTH + x) * 4u;
+            assert(opaque[at] > 0.01f);
+            const double drawn = 1.0 - (double)picture[at] / (double)opaque[at];
+            const double exact = 1.0 - exp(-depth);
+            const double error = fabs(drawn - exact) / exact;
+            worst[option] = error > worst[option] ? error : worst[option];
+        }
+        free(picture);
+    }
+    printf("thin layers: mist 0.5 thick over the ground, down the screen's middle: its opacity is off by up to %.0f %% "
+           "without the option, %.1f %% with it\n", 100.0 * worst[0], 100.0 * worst[1]);
+    /* (What is left with it is the grid's rows: the ground under the sheet runs 0.7 of a slice from one to the next.) */
+    assert(worst[0] > 0.9 && worst[1] < 0.2);
+    free(opaque);
+    set_volumes(smoke, NULL);
+}
+
 int main(void) {
     (void)setvbuf(stdout, NULL, _IONBF, 0);
     shader_set_in(&shaders, BTBH_GPU_SMOKE_SHADER_DIR);
@@ -5227,6 +5366,7 @@ int main(void) {
     check_prewarm(&b, &c, &field_b, &field_c);
     check_prewarm_in(&b, &c, &field_b, &field_c);
     check_grid_case(&a, &current, &previous);
+    check_thin_layers(&a, &current, &previous);
     check_analytic(&a, &current, &previous);
     check_shadow(&a);
     check_views(&a, &current, &previous);

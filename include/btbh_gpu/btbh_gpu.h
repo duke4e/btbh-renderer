@@ -10,7 +10,7 @@ extern "C" {
 
 /* The version of this API (semver, COORDINATION.md); release tags are v<major>.<minor>.<patch>. */
 #define BTBH_GPU_VERSION_MAJOR 0
-#define BTBH_GPU_VERSION_MINOR 50
+#define BTBH_GPU_VERSION_MINOR 51
 #define BTBH_GPU_VERSION_PATCH 0
 
 #define BTBH_GPU_DRIVER_NAME_CAPACITY 32u
@@ -6431,8 +6431,19 @@ enum {
        the setting runs as set. Its value, 64, is also BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE's, a volume's flag
        (BTBHGPUSceneVolume.flags): that bit on the setting's flags was refused through 0.33.0 and is this one since
        0.34.0, taken without a word; set each on its own struct. */
-    BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES = 1u << 6
-    /* (Bit 7: refused.) */
+    BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES = 1u << 6,
+    /* Since 0.51.0 (asked for by CHIMERA, whose mist over water, 4 m thick, showed as horizontal stripes): media about
+       as thin as the grid's slices, or thinner, draw without bands. Without it a froxel takes the medium at its slice's
+       middle, and a pixel takes its slice's media as spread evenly over it, so a thin sheet seen from above comes and
+       goes with where it falls among the slices. With it, from QUALITY_LOW up, a froxel takes the height fog and each
+       local volume as its average over the slice (however thin), lit at the middle of what the slice holds and its
+       noise read at the middle of what the volume has there, and a pixel takes the share of its slice's media that lies
+       in front of it (by the slice's quarters; by its half with BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL
+       capping). The fields and the clearings are still taken at the slice's middle; an IN_VOLUMES batch takes the
+       averages, not the shares within a slice; the light is still one value a slice. It needs no more memory, pipelines
+       or files, may change every frame and keeps the history. At QUALITY_ANALYTIC (its height fog is exact) it changes
+       nothing; without it the frames are those before it, to the byte. */
+    BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS = 1u << 7
 };
 
 /* BTBHGPUSceneVolume.shape. r is a point's distance from the centre in the volume's own frame (its half-axes are 1). */
@@ -6810,6 +6821,8 @@ BTBHGPUResult btbh_gpu_window_scene_volume_report(
 #define BTBH_GPU_SCENE_HAS_VOLUME_HAZE 1
 /* Defined when BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL exists (since 0.20.0). */
 #define BTBH_GPU_SCENE_HAS_VOLUME_GLOBAL_CAP 1
+/* Defined when BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS exists (since 0.51.0). */
+#define BTBH_GPU_SCENE_HAS_VOLUME_THIN_LAYERS 1
 /* Defined when BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS exists (since 0.33.0, RFC 0030). */
 #define BTBH_GPU_SCENE_HAS_VOLUME_ANALYTIC_SLABS 1
 /* Defined when BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE exists (since 0.33.0, RFC 0030). */
