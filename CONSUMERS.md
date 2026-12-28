@@ -12,7 +12,7 @@ this current; a game's session asks (an issue) when something here changes. Rule
 | Consumes through | git submodule `City Generator (r3d)/Vendor/BTBHRenderer`, SwiftPM `.package(path:)`; products `BTBHRenderer`, `BTBHRendererGPU` | `crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from `BTBH_RENDERER_DIR` (default `../btbh-renderer`), bindgen over `btbh_gpu.h` | git submodule `external/btbh-renderer`; its CMake globs `src/gpu/*.c` into a static `btbh_gpu` | `v2/crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from the checkout `v2/renderer.pin` names (`BTBH_RENDERER_DIR` overrides it), bindgen over `btbh_gpu.h` |
 | Native deps | renderer's CMake (`build-gpu-game.ps1/.sh`, `build-gpu-game-linux.sh`): SDL3 static, Assimp, shadercross | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/build_prebuilt.ps1`) | system SDL3, Assimp, zlib | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/stage_prebuilt.py`) |
 | Shaders | renderer's CMake → SPIR-V / metallib staged into `GPUShaders/` | `tools/build_shaders.py` (shadercross → SPIR-V in `assets-cache/shaders`), list read from the renderer's `CMakeLists.txt` | its CMake: shadercross → SPIR-V → MSL → `xcrun metal` metallib, list read from the renderer's `CMakeLists.txt` | `v2/tools/build_shaders.py` |
-| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.29.0` (tag `v0.29.0`; CHIMERA `4370c712`, 2026-12-07) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.28.0` (tag `v0.28.0`; BTBH `8e57f381c`, 2026-12-05) |
+| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.50.0` (tag `v0.50.0`; CHIMERA `99f13640`, 2026-12-28) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.49.2` (tag `v0.49.2`; BTBH `41d6ef0f9`, 2026-12-27) |
 
 ## Features used
 
@@ -45,10 +45,11 @@ v0.4.0: its HUD text through `window_font_load_ex` (RFC 0004 A: oversampled 3×1
 R8 font atlases, the x-height snap (rounded) for faces under 22 px, `NO_SUN_SHADOW` on ornaments under 4 px on screen,
 and `KEEP_ORDER` on its ground with the scenery drawn before it. `opaque_sort` and the floored snap are wired but off.
 `build.rs` gates them on `BTBH_GPU_SCENE_HAS_OPAQUE_SORT` and `BTBH_GPU_HAS_FONT_FLAGS`. From v0.14.2 (straight from
-v0.5.1): no new opt-in, and the 32 MiB upload staging default applies. Its own shadow-only mark sits in the batch's last
-byte (`ssao_reserved[0]`, byte 255; it was `ssao_reserved[1]` up to 0.11.0), which the renderer keeps reserved and in
-the run key. Giving that byte a meaning needs CHIMERA to move its mark first. It presents through `_with_visibility`
-(`gpu.rs:2607`). Not used yet: terrain. Requested (drafts in `docs/rfc/`): layered terrain (0001), height fog and water
+v0.5.1): no new opt-in, and the 32 MiB upload staging default applies. Its own shadow-only mark sat in the batch's byte
+255 up to 0.29.0. The renderer took that byte for `flags3` in 0.45.0, so since `99f13640` the mark is in the
+`animation_index` of a batch without an animation library: the renderer reads that field only with a library, and keeps
+it in the run key. Giving it a meaning there needs CHIMERA to move its mark first. It presents through
+`_with_visibility`. Not used yet: terrain. Requested (drafts in `docs/rfc/`): layered terrain (0001), height fog and water
 at RTS scale (0002), light regions (0003). Its map lanterns and its structures' night lights go through `lamp_*`. Since
 v0.19.1 (from v0.14.2), lit volumes (RFC 0019), on by default: height fog for the abyss's lower mist and four lit boxes
 of canal mist, at LOW on its Low and Medium presets, MEDIUM on High and HIGH on Ultra. Since 0.21.1, its fog of war is a
@@ -69,7 +70,15 @@ tall rock right on the sight edge is darker at strategic zoom, since it takes th
 the dusk behind a walking unit is a little darker, partly from its 10 Hz writes. Not measured: the first frame with the
 anchored field (no prewarm), night, and its Low, Medium and Ultra presets. Still unflagged: its Optical Fluid refraction
 (refraction refuses the flag) and the waterfall spray (before the volumes the height fog swallows it, so it dims the
-spray itself). HDR output and distortion are off.
+spray itself). Since 0.50.0 (straight from 0.29.0, `99f13640`): the pin alone keeps its picture (0 to 4 pixels apart in
+the menu, a mission and a big fight; at most 0.09 % of the pixels in the map viewer, nearly all by one level). A frame
+costs +0.01 ms of GPU in a big fight, +0.10 in a base and +0.20 with the whole map in view (High, 1080p, 3070 Ti; its
+notes doubt the last two are the renderer's); the CPU's cost is undecided. The same day's round (main `f6538d8a`) turned
+on, from here: `SURFACE_FX_CARD`, `SURFACE_LIT_PARTICLE` with its shadow, `SURFACE_ICE`, `SURFACE_SHATTER` and
+`SURFACE_DISSOLVE`; a cover layer; the world detail table on its baked ground; water flow; the wetness with
+`set_wet_ground`; distortion; the scene prewarm and `btbh_gpu_model_prepare_memory`; the Neutral tonemap in place of
+ACES. Not used: the radiance cascades, effect volumes and HDR output. Wanted: thin mist over water and in hollows, which
+falls into one or two of the volumes' slices and shows as bands. Its own account: `docs/v2/napredak/renderer-050.md`.
 
 **Be The Bullet Hell v2** (`v2/crates/v2-platform/src/gpu.rs`, bindgen; it took over CHIMERA's sys crate):
 instanced model batches with vertex colours, one albedo/normal/ORM set per batch (kit detail maps since BTBH
@@ -644,7 +653,8 @@ away again. `at_sun` reads the mood's `sun_energy`, without the flash. If the ri
 `rim_sun_energy`; if not, keep `at_sun` (the renderer needs nothing new for either). A 0.44.0 renderer refuses a look
 with either field set and ignores `flags3` (the blend). `flags3` was `ssao_reserved[0]`, which no release said must be 0
 or checked: a host that leaves junk in byte 255 now gets INVALID_ARGUMENT (a bit the renderer doesn't know) or the face
-normal (bit 0). Every known host zeroes it; one that copies the byte from elsewhere must clear it. Measured on this
+normal (bit 0). v2 zeroes it; CHIMERA kept a mark of its own there and moved it on adopting 0.50.0; a host that copies
+the byte from elsewhere must clear it. Measured on this
 desktop's RTX 3070 Ti against 0.44.0's look: with SPECULAR about +0.012 ms per 1080p screen of lit surface dry (+0.008
 of it from the review's fix round, its cause not found) and +0.016 fully wet; without SPECULAR, as v2 draws, and for the
 face bit, nothing to measure in the first cut (the fix round's not measured without SPECULAR); the cold prewarm makes

@@ -329,7 +329,8 @@ asserting `soft_fade_fallback_count` 0; its gates on `788155d34` and `4b235fc3c`
   highlight one region.
 
 CHIMERA, Tyrian3D and v1: no code change; they rebuild and draw 0.44.0's frames pixel for pixel. A host must zero the
-batch's byte 255 (`flags3`), which every known host does.
+batch's byte 255 (`flags3`). (Corrected 2026-12-28: CHIMERA didn't. It kept its shadow-only mark there, which 0.45.0 and
+newer refuse, and moved it on adopting 0.50.0.)
 
 ### The soft fade on refraction and under the cascades (RFC 0037, v2's soft fx)
 
@@ -551,8 +552,8 @@ marked "the fix round" below.
   0, naming it): loud and before any frame, where drawing without them would draw a look the host didn't ask for. It
   ignores `flags3` (it never read or checked the byte): the batch draws with the blend, 0.44.0's look.
 - `flags3` was `ssao_reserved[0]`, which no release said must be 0 or checked: a host that leaves junk in byte 255 gets
-  INVALID_ARGUMENT (a bit the renderer doesn't know) or the face normal (bit 0) from 0.45.0. Every known host zeroes
-  the batch.
+  INVALID_ARGUMENT (a bit the renderer doesn't know) or the face normal (bit 0) from 0.45.0. (Corrected 2026-12-28:
+  CHIMERA kept a mark of its own in that byte; see the note above.)
 
 #### Cost
 
