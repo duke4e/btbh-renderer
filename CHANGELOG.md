@@ -9,7 +9,8 @@ All notable changes to this project are documented here. The format follows
 ## [0.51.0] — 2026-12-28
 
 0.51.0: thin mist without bands in the lit volumes, as an option asked for by CHIMERA, whose mist over water, 4 m thick,
-showed as horizontal stripes.
+showed as horizontal stripes. The renderer's check on the candidate `1fabfd672` (`check.ps1`, Windows, Vulkan, RTX 3070
+Ti): 105/105, 214 shaders. Not run on a Mac or a phone; built into CHIMERA for the pictures below only.
 
 - **`BTBH_GPU_SCENE_VOLUMES_THIN_LAYERS`** (a flag of `BTBHGPUSceneVolumes`, 128; `BTBH_GPU_SCENE_HAS_VOLUME_THIN_LAYERS`),
   from `QUALITY_LOW` up. The grid took a medium at each slice's middle and spread it evenly over the slice, so a sheet
