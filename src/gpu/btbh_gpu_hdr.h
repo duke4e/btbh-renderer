@@ -533,6 +533,43 @@ static inline void btbh_hdr_fold_pixel(const float v[3], float ratio, float out[
     }
 }
 
+/* ---- RCAS on HDR values (0.51.1) --------------------------------------------------------------------------------- */
+
+/* production_upscale_fsr_rcas.frag.hlsl at one pixel. taps: above, left, the pixel, right, below (encoded, at or above
+   0). tail_peak: the HDR tail's peak, P^(1/2.2); 1 gives SDR's RCAS.
+   Each channel may be sharpened up to its highest tap, and never less than paper white (1) nor more than the tail's peak:
+   - with every tap at or under 1 that is SDR's RCAS to the letter, at any tail_peak;
+   - a tap above 1 leaves no room in its channel, so the lobe is 0 and the pixel passes as it is. The lobe goes to 0 as a
+     tap nears 1 from below too, so nothing jumps there.
+   Up to 0.51.0 every channel's peak was the tail's, and an edge under white was sharpened past it. */
+static inline void btbh_hdr_rcas_pixel(const float taps[5][3], float tail_peak, float out[3])
+{
+    float peak[3];
+    float lobe = -1.0f;
+    for (int channel = 0; channel < 3; ++channel) {
+        const float centre = taps[2][channel];
+        float lowest = taps[0][channel];
+        float highest = taps[0][channel];
+        for (int tap = 1; tap < 5; ++tap) {
+            if (tap != 2) {
+                lowest = fminf(lowest, taps[tap][channel]);
+                highest = fmaxf(highest, taps[tap][channel]);
+            }
+        }
+        const float top = fmaxf(highest, centre);
+        peak[channel] = fminf(fmaxf(top, 1.0f), tail_peak);
+        const float hit_minimum = fminf(lowest, centre) / fmaxf(4.0f * highest, 1.0e-5f);
+        const float hit_maximum = (peak[channel] - top) / fminf(4.0f * lowest - 4.0f * peak[channel], -1.0e-5f);
+        lobe = fmaxf(lobe, fmaxf(-hit_minimum, hit_maximum));
+    }
+    lobe = fmaxf(-(0.25f - 1.0f / 16.0f), fminf(lobe, 0.0f)) * exp2f(-0.2f);
+    for (int channel = 0; channel < 3; ++channel) {
+        const float sum = taps[0][channel] + taps[1][channel] + taps[3][channel] + taps[4][channel];
+        const float value = (lobe * sum + taps[2][channel]) / (4.0f * lobe + 1.0f);
+        out[channel] = fminf(fmaxf(value, 0.0f), peak[channel]);
+    }
+}
+
 /* IEEE half to float and back (round to nearest even), for the read-backs and the tests. */
 static inline float btbh_hdr_half_to_float(uint16_t half)
 {

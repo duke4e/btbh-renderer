@@ -21,6 +21,9 @@
  *   - captures and copies: the frame-format copy exact, the copy into an SDR target the CPU fold within 1 code, the
  *     capture in RGBA16F; render_target_create_ex's flags;
  *   - the HDR tail with FXAA, SMAA, FSR 1, FSR 3, tilt-shift, the LUT and CAS: finite, under the tail's peak.
+ *   - RCAS (0.51.1): its HDR shader on a made-up image against the CPU reference, against SDR's shader where every tap is
+ *     at or under paper white, and unchanged beside a highlight; white and black edges under FSR 1 and FSR 3: no value
+ *     above paper white, the picture P = 1 gives; a real highlight as bright as without an upscaler.
  * Phase 2 (0.21.0):
  * - the highlight controls' round trip, clamps and refusals, the state's values in use and the line's knee, tau and
  *   hsat; BTBH_GPU_HDR_KNEE and BTBH_GPU_HDR_SHOULDER winning (the TONE override bit) on the GPU too;
@@ -226,11 +229,12 @@ static BTBHGPUSceneGeometryBatch cube_batch(const SmokeWindow *smoke, uint32_t f
 }
 
 /* The scene: 0, the ground and four lit boxes, two unlit emissive boxes (an orange one at about 3 and a white one at
-   12); 1 (0.21.0, the highlight check), every instance unlit: a dim ground and six colours of distinct heats. */
+   12); 1 (0.21.0, the highlight check), every instance unlit: a dim ground and six colours of distinct heats; 2 (0.51.1,
+   RCAS), every instance unlit: white, near white and grey boxes on a black ground. */
 static int scene_set = 0;
 
 static uint32_t smoke_batches(const SmokeWindow *smoke, BTBHGPUSceneGeometryBatch out[2]) {
-    if (scene_set == 1) {
+    if (scene_set != 0) {
         out[0] = cube_batch(smoke, 0u, INSTANCE_COUNT);
         out[0].unlit_enabled = 1u;
         return 1u;
@@ -269,8 +273,11 @@ static const float highlight_colours[INSTANCE_COUNT][3] = {
     { 2.0f, 1.1f, 0.2f },
 };
 
+/* Scene 2's greys: black, then what ACES brings to 1 (12), 0.96 to 0.98 (3, 2) and lower. */
+static const float edge_greys[INSTANCE_COUNT] = { 0.0f, 12.0f, 3.0f, 2.0f, 0.8f, 12.0f, 0.3f };
+
 static void smoke_instances(float out[INSTANCE_COUNT][INSTANCE_FLOATS]) {
-    if (scene_set == 1) {
+    if (scene_set != 0) {
         static const float places[INSTANCE_COUNT][6] = {
             { 0.0f, -0.05f, 0.0f, 10.0f, 0.1f, 10.0f },
             { -2.0f, 0.75f, -1.5f, 1.2f, 1.5f, 1.2f },
@@ -282,8 +289,10 @@ static void smoke_instances(float out[INSTANCE_COUNT][INSTANCE_FLOATS]) {
         };
         for (uint32_t index = 0u; index < INSTANCE_COUNT; ++index) {
             const float *place = places[index];
+            const float grey[3] = { edge_greys[index], edge_greys[index], edge_greys[index] };
+            const float *colour = scene_set == 1 ? highlight_colours[index] : grey;
             put_instance(out[index], place[0], place[1], place[2], place[3], place[4], place[5],
-                highlight_colours[index][0], highlight_colours[index][1], highlight_colours[index][2]);
+                colour[0], colour[1], colour[2]);
         }
         return;
     }
@@ -2220,6 +2229,283 @@ static void check_tail(BTBHGPUDevice *device) {
     btbh_gpu_window_destroy(smoke.window);
 }
 
+#define RCAS_IMAGE 64u
+
+/* `image` (RCAS_IMAGE squared, halves) through one of RCAS's shaders into RGBA16F, read back as floats. */
+static float *run_rcas(SmokeWindow *smoke, const char *shader, const uint16_t *image, float tail_peak) {
+    SDL_GPUDevice *gpu = smoke->window->device->gpu;
+    const uint32_t size = RCAS_IMAGE * RCAS_IMAGE * 4u * (uint32_t)sizeof(uint16_t);
+    char message[256] = "";
+    SDL_GPUGraphicsPipeline *pipeline = btbh_gpu_window_hdr_create_pass_pipeline(smoke->window, shader,
+        SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, message, sizeof(message));
+    if (pipeline == NULL) {
+        fprintf(stderr, "%s: %s\n", shader, message);
+    }
+    assert(pipeline != NULL);
+    SDL_GPUTexture *textures[2];
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        SDL_GPUTextureCreateInfo info;
+        SDL_zero(info);
+        info.type = SDL_GPU_TEXTURETYPE_2D;
+        info.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+        info.usage = index == 0u ? SDL_GPU_TEXTUREUSAGE_SAMPLER : SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+        info.width = RCAS_IMAGE;
+        info.height = RCAS_IMAGE;
+        info.layer_count_or_depth = 1u;
+        info.num_levels = 1u;
+        textures[index] = SDL_CreateGPUTexture(gpu, &info);
+        assert(textures[index] != NULL);
+    }
+    SDL_GPUSamplerCreateInfo sampler_info;
+    SDL_zero(sampler_info);
+    SDL_GPUSampler *sampler = SDL_CreateGPUSampler(gpu, &sampler_info);
+    SDL_GPUTransferBuffer *transfers[2];
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        SDL_GPUTransferBufferCreateInfo info;
+        SDL_zero(info);
+        info.usage = index == 0u ? SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD : SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+        info.size = size;
+        transfers[index] = SDL_CreateGPUTransferBuffer(gpu, &info);
+        assert(transfers[index] != NULL);
+    }
+    assert(sampler != NULL);
+    memcpy(SDL_MapGPUTransferBuffer(gpu, transfers[0], false), image, size);
+    SDL_UnmapGPUTransferBuffer(gpu, transfers[0]);
+
+    SDL_GPUCommandBuffer *command = SDL_AcquireGPUCommandBuffer(gpu);
+    SDL_GPUTextureTransferInfo memory;
+    SDL_GPUTextureRegion region;
+    SDL_zero(memory);
+    SDL_zero(region);
+    region.w = RCAS_IMAGE;
+    region.h = RCAS_IMAGE;
+    region.d = 1u;
+    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(command);
+    memory.transfer_buffer = transfers[0];
+    region.texture = textures[0];
+    SDL_UploadToGPUTexture(copy, &memory, &region, false);
+    SDL_EndGPUCopyPass(copy);
+    SDL_GPUColorTargetInfo target;
+    SDL_zero(target);
+    target.texture = textures[1];
+    target.load_op = SDL_GPU_LOADOP_CLEAR;
+    target.store_op = SDL_GPU_STOREOP_STORE;
+    /* (SDR's shader reads the first four alone.) */
+    const float uniforms[8] = {
+        1.0f / (float)RCAS_IMAGE, 1.0f / (float)RCAS_IMAGE, (float)RCAS_IMAGE, (float)RCAS_IMAGE,
+        tail_peak, 0.0f, 0.0f, 0.0f,
+    };
+    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(command, &target, 1u, NULL);
+    const SDL_GPUTextureSamplerBinding binding = { .texture = textures[0], .sampler = sampler };
+    SDL_BindGPUGraphicsPipeline(pass, pipeline);
+    SDL_BindGPUFragmentSamplers(pass, 0u, &binding, 1u);
+    SDL_PushGPUFragmentUniformData(command, 0u, uniforms, (uint32_t)sizeof(uniforms));
+    SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
+    SDL_EndGPURenderPass(pass);
+    copy = SDL_BeginGPUCopyPass(command);
+    memory.transfer_buffer = transfers[1];
+    region.texture = textures[1];
+    SDL_DownloadFromGPUTexture(copy, &region, &memory);
+    SDL_EndGPUCopyPass(copy);
+    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+    assert(fence != NULL && SDL_WaitForGPUFences(gpu, true, &fence, 1u));
+    SDL_ReleaseGPUFence(gpu, fence);
+
+    float *values = malloc(RCAS_IMAGE * RCAS_IMAGE * 4u * sizeof(float));
+    const uint16_t *halves = SDL_MapGPUTransferBuffer(gpu, transfers[1], false);
+    assert(values != NULL && halves != NULL);
+    for (uint32_t index = 0u; index < RCAS_IMAGE * RCAS_IMAGE * 4u; ++index) {
+        values[index] = btbh_hdr_half_to_float(halves[index]);
+    }
+    SDL_UnmapGPUTransferBuffer(gpu, transfers[1]);
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        SDL_ReleaseGPUTransferBuffer(gpu, transfers[index]);
+        SDL_ReleaseGPUTexture(gpu, textures[index]);
+    }
+    SDL_ReleaseGPUSampler(gpu, sampler);
+    SDL_ReleaseGPUGraphicsPipeline(gpu, pipeline);
+    return values;
+}
+
+/* RCAS's shaders themselves. The image: blocks of 2 x 2 random codes with black and white among them; its lower half has
+   highlights past paper white too. */
+static void check_rcas_shader(BTBHGPUDevice *device) {
+    set_env("BTBH_GPU_HDR_SIMULATE", "hdr10");
+    SmokeWindow smoke = open_window(device, "HDR smoke: RCAS", false);
+    set_env("BTBH_GPU_HDR_SIMULATE", NULL);
+    const BTBHGPUScenePost post = smoke_post();
+    const BTBHGPUWindowHDRState state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 203.0f, 1000.0f);
+    assert(state.active == 1u);
+    /* (A frame: the passes find their shaders beside the present's.) */
+    frame(&smoke, &post);
+    const float peak = powf(state.highlight_ratio, 1.0f / 2.2f);
+    static uint16_t image[RCAS_IMAGE * RCAS_IMAGE * 4u];
+    uint32_t seed = 7u;
+    for (uint32_t y = 0u; y < RCAS_IMAGE; ++y) {
+        for (uint32_t x = 0u; x < RCAS_IMAGE; ++x) {
+            uint16_t *texel = &image[(y * RCAS_IMAGE + x) * 4u];
+            if (x % 2u == 1u || y % 2u == 1u) {
+                const uint32_t corner = ((y & ~1u) * RCAS_IMAGE + (x & ~1u)) * 4u;
+                memmove(texel, &image[corner], 4u * sizeof(uint16_t));
+                continue;
+            }
+            for (uint32_t channel = 0u; channel < 3u; ++channel) {
+                seed = seed * 1664525u + 1013904223u;
+                const uint32_t bits = seed >> 12;
+                float value = (float)(bits & 0xffu) / 255.0f;
+                value = (bits & 0x3f00u) == 0u ? 1.0f : ((bits & 0x3f00u) == 0x100u ? 0.0f : value);
+                if (y >= RCAS_IMAGE / 2u && (bits & 0x3c000u) == 0u) {
+                    /* (Under the peak also once rounded to a half: the shader clamps there.) */
+                    value = 1.0f + (0.99f * peak - 1.0f) * value;
+                }
+                texel[channel] = btbh_hdr_float_to_half(value);
+            }
+            texel[3] = btbh_hdr_float_to_half(1.0f);
+        }
+    }
+    float *hdr = run_rcas(&smoke, "production_upscale_fsr_rcas_hdr.frag", image, peak);
+    float *hdr_at_one = run_rcas(&smoke, "production_upscale_fsr_rcas_hdr.frag", image, 1.0f);
+    float *sdr = run_rcas(&smoke, "production_upscale_fsr_rcas.frag", image, 1.0f);
+    float largest_error = 0.0f;
+    float largest_from_sdr = 0.0f;
+    float largest_over = 0.0f;
+    uint32_t under_white = 0u;
+    uint32_t beside_highlights = 0u;
+    uint32_t moved = 0u;
+    uint32_t sharpened = 0u;
+    for (uint32_t y = 0u; y < RCAS_IMAGE; ++y) {
+        for (uint32_t x = 0u; x < RCAS_IMAGE; ++x) {
+            const uint32_t places[5][2] = {
+                { x, y > 0u ? y - 1u : 0u }, { x > 0u ? x - 1u : 0u, y }, { x, y },
+                { x + 1u < RCAS_IMAGE ? x + 1u : x, y }, { x, y + 1u < RCAS_IMAGE ? y + 1u : y },
+            };
+            float taps[5][3];
+            float highest = 0.0f;
+            float tops[3] = { 1.0f, 1.0f, 1.0f };
+            for (uint32_t tap = 0u; tap < 5u; ++tap) {
+                for (uint32_t channel = 0u; channel < 3u; ++channel) {
+                    const float value = btbh_hdr_half_to_float(
+                        image[(places[tap][1] * RCAS_IMAGE + places[tap][0]) * 4u + channel]);
+                    taps[tap][channel] = value;
+                    highest = fmaxf(highest, value);
+                    tops[channel] = fmaxf(tops[channel], value);
+                }
+            }
+            float expected[3];
+            btbh_hdr_rcas_pixel(taps, peak, expected);
+            under_white += highest <= 1.0f ? 1u : 0u;
+            beside_highlights += highest > 1.0f ? 1u : 0u;
+            for (uint32_t channel = 0u; channel < 3u; ++channel) {
+                const uint32_t index = (y * RCAS_IMAGE + x) * 4u + channel;
+                largest_error = fmaxf(largest_error, fabsf(hdr[index] - expected[channel]));
+                largest_over = fmaxf(largest_over, hdr[index] - tops[channel]);
+                if (highest <= 1.0f) {
+                    largest_from_sdr = fmaxf(largest_from_sdr, fmaxf(fabsf(hdr[index] - sdr[index]),
+                        fabsf(hdr_at_one[index] - sdr[index])));
+                    sharpened += fabsf(hdr[index] - taps[2][channel]) > 0.004f ? 1u : 0u;
+                } else {
+                    moved += hdr[index] != taps[2][channel] ? 1u : 0u;
+                }
+            }
+        }
+    }
+    printf("RCAS's shader: against the CPU within %.5f; %u pixels with every tap at or under white (%u values sharpened) "
+        "within %.5f of SDR's shader; %u beside a highlight, %u values of them changed; at most %.5f over the highest tap "
+        "or white\n", (double)largest_error, under_white, sharpened, (double)largest_from_sdr, beside_highlights, moved,
+        (double)largest_over);
+    assert(under_white > 1500u && sharpened > 1000u && beside_highlights > 500u);
+    /* (A half's last place is 0.002 past 2.) */
+    assert(largest_error <= 4.0e-3f && largest_from_sdr <= 1.0e-3f);
+    assert(moved == 0u && largest_over <= 0.0f);
+    free(hdr);
+    free(hdr_at_one);
+    free(sdr);
+    btbh_gpu_window_destroy(smoke.window);
+}
+
+/* `count` frames of the scene in a window of its own under one upscaler, at 203 nits of paper white; the last one. */
+static float *upscaled_frame(BTBHGPUDevice *device, uint8_t upscale, float peak_nits, uint32_t count, uint32_t *pixels) {
+    set_env("BTBH_GPU_HDR_SIMULATE", "hdr10");
+    SmokeWindow smoke = open_window(device, "HDR smoke: RCAS edges", false);
+    set_env("BTBH_GPU_HDR_SIMULATE", NULL);
+    BTBHGPUScenePost post = smoke_post();
+    post.upscale_mode = upscale;
+    post.temporal_camera_near = 0.1f;
+    post.temporal_camera_far = 60.0f;
+    post.temporal_vertical_fov = 1.0f;
+    post.temporal_frame_seconds = 1.0f / 60.0f;
+    post.temporal_meters_per_unit = 1.0f;
+    const BTBHGPUWindowHDRState state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 203.0f, peak_nits);
+    assert(state.active == 1u);
+    for (uint32_t index = 0u; index < count; ++index) {
+        frame(&smoke, &post);
+    }
+    float *values = read_frame(&smoke);
+    *pixels = smoke.width * smoke.height;
+    btbh_gpu_window_destroy(smoke.window);
+    return values;
+}
+
+static float largest_channel(const float *values, uint32_t pixels, uint32_t *above_white) {
+    float largest = 0.0f;
+    *above_white = 0u;
+    for (uint32_t pixel = 0u; pixel < pixels; ++pixel) {
+        const float value = fmaxf(values[pixel * 4u], fmaxf(values[pixel * 4u + 1u], values[pixel * 4u + 2u]));
+        largest = fmaxf(largest, value);
+        *above_white += value > 1.0f ? 1u : 0u;
+    }
+    return largest;
+}
+
+/* RCAS in the frame, after EASU and after FSR 3. */
+static void check_rcas_edges(BTBHGPUDevice *device) {
+    static const uint8_t modes[2] = { BTBH_GPU_SCENE_UPSCALE_FSR1, BTBH_GPU_SCENE_UPSCALE_FSR3 };
+    static const char *const names[2] = { "FSR 1", "FSR 3" };
+    uint32_t pixels = 0u;
+    uint32_t above = 0u;
+    set_shoulder = 0.0f;
+    set_saturation = 0.0f;
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        /* White (12 through ACES) and black, all under the knee: nothing here may pass paper white. */
+        scene_set = 2;
+        set_knee = 20.0f;
+        float *at_one = upscaled_frame(device, modes[index], 203.0f, 8u, &pixels);
+        float *edges = upscaled_frame(device, modes[index], 1000.0f, 8u, &pixels);
+        const float brightest = largest_channel(edges, pixels, &above);
+        float largest_difference = 0.0f;
+        uint32_t different = 0u;
+        for (uint32_t value = 0u; value < pixels * 4u; ++value) {
+            if (value % 4u != 3u) {
+                largest_difference = fmaxf(largest_difference, fabsf(edges[value] - at_one[value]));
+                different += edges[value] != at_one[value] ? 1u : 0u;
+            }
+        }
+        printf("RCAS under %s, white and black edges: brightest %.4f, %u pixels above paper white; against P = 1: %u "
+            "values differ, by up to %.4f\n", names[index], (double)brightest, above, different,
+            (double)largest_difference);
+        assert(brightest > 0.99f && brightest <= 1.0f && above == 0u);
+        assert(largest_difference <= 1.0e-3f);
+        free(at_one);
+        free(edges);
+
+        /* Highlights far past the knee: as bright as with no upscaler, and there. */
+        scene_set = 1;
+        set_knee = 0.0f;
+        float *native = upscaled_frame(device, BTBH_GPU_SCENE_UPSCALE_LINEAR, 1000.0f, 1u, &pixels);
+        float *lifted = upscaled_frame(device, modes[index], 1000.0f, 8u, &pixels);
+        uint32_t native_above = 0u;
+        const float native_brightest = largest_channel(native, pixels, &native_above);
+        const float lifted_brightest = largest_channel(lifted, pixels, &above);
+        printf("RCAS under %s, highlights: brightest %.4f, %u pixels above paper white; with no upscaler %.4f, %u\n",
+            names[index], (double)lifted_brightest, above, (double)native_brightest, native_above);
+        assert(fabsf(lifted_brightest - native_brightest) <= 5.0e-3f * native_brightest);
+        assert(native_above > 200u && above > native_above * 9u / 10u && above < native_above * 11u / 10u);
+        free(native);
+        free(lifted);
+    }
+    scene_set = 0;
+}
+
 int main(void) {
     (void)setvbuf(stdout, NULL, _IONBF, 0);
     (void)SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
@@ -2256,6 +2542,8 @@ int main(void) {
     check_encode_unavailable(device);
     check_copies(device);
     check_tail(device);
+    check_rcas_shader(device);
+    check_rcas_edges(device);
     check_highlight(device);
     check_tone_switches(device);
     check_auto_peak(device);

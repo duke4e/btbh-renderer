@@ -772,6 +772,10 @@ CHIMERA: set the flag whenever its mist boxes or height fog are in the setting, 
 maps draw without stripes with it. For v2: worth trying where its ground fog is a height fog or a local volume; its
 fields (slabs) don't take it. Without the flag every frame is as before; v1 and Tyrian3D need only a rebuild.
 
+In 0.51.1 (`v0.51.1`, 2026-12-30; one compiled shader file changes, no API change): in HDR output FSR's sharpening no
+longer makes edges brighter than paper white. Nothing to call; ship the new shader set. Only v2 has HDR output: its HDR
+frames with FSR change at white edges, its SDR frames don't. CHIMERA, v1 and Tyrian3D need only a rebuild.
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025 phase 2, draft),

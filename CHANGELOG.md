@@ -6,6 +6,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.51.1] — 2026-12-30
+
+0.51.1: in HDR, sharpening no longer makes an edge brighter than paper white, asked for by Be The Bullet Hell v2. One of
+the 214 compiled shader files changes (`production_upscale_fsr_rcas_hdr.frag`); no API or struct change.
+
+- **RCAS, the sharpening after FSR 1 and FSR 3, in HDR output** took the display's peak as its limit where SDR takes
+  white. An edge between white and something darker was sharpened past white (255 to 282 at 400/800 nits), and its dark
+  side went darker than in SDR. Now a channel may go up to its brightest neighbour, or to white where that is dimmer:
+  - where nothing passes white the result is SDR's exactly, whatever the display's peak;
+  - a pixel beside a real highlight is left as it is, so highlights keep their brightness.
+- In v2's frames (1920 x 1080, FSR 3 at 0.67, 400/800 nits) the share of the picture over 420 nits falls to what native
+  resolution without sharpening shows: 0.227 to 0.059 % (native 0.055 %) in one, 0.294 to 0.035 % (0.044 %) in another.
+- Every game with HDR output and FSR gets it: its HDR picture changes at such edges, with nothing to call. SDR frames, and
+  HDR without FSR, don't change: SDR's shader keeps its bytes.
+- Cost: under 0.01 ms at 3840 x 2160 (RTX 3070 Ti).
+- `btbh_gpu_hdr_test` and `btbh_gpu_hdr_smoke` check it (RFC 0017, "RCAS under paper white").
+
 ## [0.51.0] — 2026-12-28
 
 0.51.0: thin mist without bands in the lit volumes, as an option asked for by CHIMERA, whose mist over water, 4 m thick,

@@ -6,6 +6,8 @@
  * - PQ: BT.2100's values (203 and 1000 nits), its round trip; BT.709 to BT.2020 keeps white.
  * - The encode of paper white and of a highlight, in both compositions, and its clamp at the peak.
  * - The fold: the identity at and below its knee and for P = 1, continuous, the peak to 1.
+ * - RCAS (0.51.1): SDR's result exactly while every tap is at or under paper white, whatever the peak; no jump as a tap
+ *   passes white; never above the highest tap or white; a pixel beside a highlight as it is.
  * - Halves both ways, the RGBA8 clamp.
  * - BTBHGPUWindowHDRSettings, BTBHGPUWindowHDRState and BTBHGPUPlatformSnapshot's sizes and offsets on 64-bit.
  * Phase 2 (0.21.0), against renderer-hdr-phase2-reference.py's numbers (a numpy port of the shaders, configs E, G and
@@ -231,6 +233,112 @@ static void check_fold(void) {
     float out[3];
     btbh_hdr_fold_pixel(sdr, 1.0f, out);
     assert(out[0] == sdr[0] && out[1] == sdr[1] && out[2] == sdr[2]);
+}
+
+/* AMD's RCAS on SDR values, written out with its peak of 1 (production_upscale_fsr_rcas.frag without BTBH_HDR_OUTPUT). */
+static void sdr_rcas(const float taps[5][3], float out[3]) {
+    float lobe = -1.0f;
+    for (int channel = 0; channel < 3; ++channel) {
+        const float b = taps[0][channel];
+        const float d = taps[1][channel];
+        const float e = taps[2][channel];
+        const float f = taps[3][channel];
+        const float h = taps[4][channel];
+        const float minimum = fminf(fminf(b, d), fminf(f, h));
+        const float maximum = fmaxf(fmaxf(b, d), fmaxf(f, h));
+        const float hit_minimum = fminf(minimum, e) / fmaxf(4.0f * maximum, 1.0e-5f);
+        const float hit_maximum = (1.0f - fmaxf(maximum, e)) / fminf(4.0f * minimum - 4.0f, -1.0e-5f);
+        lobe = fmaxf(lobe, fmaxf(-hit_minimum, hit_maximum));
+    }
+    lobe = fmaxf(-0.1875f, fminf(lobe, 0.0f)) * exp2f(-0.2f);
+    for (int channel = 0; channel < 3; ++channel) {
+        const float sum = taps[0][channel] + taps[1][channel] + taps[3][channel] + taps[4][channel];
+        out[channel] = btbh_hdr_saturate((lobe * sum + taps[2][channel]) / (4.0f * lobe + 1.0f));
+    }
+}
+
+static void check_rcas(void) {
+    const float peaks[4] = { 1.0f, powf(2.0f, 1.0f / 2.2f), powf(1000.0f / 203.0f, 1.0f / 2.2f), powf(10.0f, 1.0f / 2.2f) };
+    uint32_t seed = 1u;
+    uint32_t sharpened = 0u;
+    uint32_t beside_highlights = 0u;
+    for (uint32_t index = 0u; index < 200000u; ++index) {
+        /* Codes of 8 bits, black and white among them often; every other set reaches past white in some taps. */
+        float taps[5][3];
+        float highest = 0.0f;
+        float tops[3] = { 0.0f, 0.0f, 0.0f };
+        const float peak = peaks[index % 4u];
+        const int lifted = (index / 4u) % 2u == 1u && peak > 1.0f;
+        for (int tap = 0; tap < 5; ++tap) {
+            for (int channel = 0; channel < 3; ++channel) {
+                seed = seed * 1664525u + 1013904223u;
+                const uint32_t bits = seed >> 12;
+                float value = (float)(bits & 0xffu) / 255.0f;
+                value = (bits & 0x3f00u) == 0u ? 1.0f : ((bits & 0x3f00u) == 0x100u ? 0.0f : value);
+                if (lifted && (bits & 0x3c000u) == 0u) {
+                    value = 1.0f + (peak - 1.0f) * value;
+                }
+                taps[tap][channel] = value;
+                highest = fmaxf(highest, value);
+                tops[channel] = fmaxf(tops[channel], value);
+            }
+        }
+        float out[3];
+        btbh_hdr_rcas_pixel(taps, peak, out);
+        if (highest <= 1.0f) {
+            float expected[3];
+            sdr_rcas(taps, expected);
+            for (int channel = 0; channel < 3; ++channel) {
+                assert(out[channel] == expected[channel]);
+                sharpened += out[channel] != taps[2][channel] ? 1u : 0u;
+            }
+        } else {
+            beside_highlights += 1u;
+            for (int channel = 0; channel < 3; ++channel) {
+                assert(out[channel] == taps[2][channel]);
+            }
+        }
+        for (int channel = 0; channel < 3; ++channel) {
+            assert(out[channel] >= 0.0f && out[channel] <= fmaxf(tops[channel], 1.0f));
+        }
+    }
+    printf("rcas: %u values sharpened as in SDR, %u pixels beside a highlight as they were\n", sharpened,
+        beside_highlights);
+    assert(sharpened > 100000u && beside_highlights > 10000u);
+
+    /* v2's lit window corner: white, two white neighbours and two dark ones. It became 282 of 255 at 400/800 nits. */
+    const float corner[5][3] = {
+        { 1.0f, 1.0f, 1.0f }, { 1.0f, 1.0f, 1.0f }, { 1.0f, 1.0f, 1.0f },
+        { 64.0f / 255.0f, 64.0f / 255.0f, 64.0f / 255.0f }, { 64.0f / 255.0f, 64.0f / 255.0f, 64.0f / 255.0f },
+    };
+    float out[3];
+    btbh_hdr_rcas_pixel(corner, peaks[1], out);
+    assert(out[0] == 1.0f && out[1] == 1.0f && out[2] == 1.0f);
+
+    /* One tap, a neighbour and then the pixel itself, from 0.98 to 1.4 beside a dark one: no jump. */
+    for (int place = 0; place < 2; ++place) {
+        float before = 0.0f;
+        float largest_step = 0.0f;
+        for (int step = 0; step <= 42000; ++step) {
+            const float value = 0.98f + 1.0e-5f * (float)step;
+            float taps[5][3];
+            for (int channel = 0; channel < 3; ++channel) {
+                taps[0][channel] = place == 0 ? value : 0.8f;
+                taps[1][channel] = 0.8f;
+                taps[2][channel] = place == 0 ? 0.8f : value;
+                taps[3][channel] = 0.8f;
+                taps[4][channel] = 0.1f;
+            }
+            btbh_hdr_rcas_pixel(taps, peaks[2], out);
+            assert(out[0] <= fmaxf(value, 1.0f));
+            largest_step = step > 0 ? fmaxf(largest_step, fabsf(out[0] - before)) : 0.0f;
+            before = out[0];
+        }
+        /* (A step of 1e-5 in a tap moves the pixel by a few times that where the lobe closes.) */
+        printf("rcas: %s from 0.98 to 1.4 in steps of 1e-5: the pixel moves by up to %.1e a step\n",
+            place == 0 ? "a neighbour" : "the pixel", (double)largest_step);
+        assert(largest_step <= 5.0e-5f);
+    }
 }
 
 static void check_halves(void) {
@@ -696,6 +804,7 @@ int main(void) {
     check_pq();
     check_encode();
     check_fold();
+    check_rcas();
     check_halves();
     check_tone();
     check_auto_peak();

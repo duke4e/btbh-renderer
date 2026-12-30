@@ -528,7 +528,8 @@ highlights would need the curve per channel in HDR; that is question 4.
   - The tail runs on it as in SDR, with the same shaders. FXAA's thresholds are relative, and EASU and Lanczos clamp to
     the neighbours. SMAA's thresholds are absolute: at or below 1 it sees SDR's values, and inside highlights it only
     finds more edges. The mirror is a blit.
-  - RCAS gets an HDR variant: peak `P^(1/2.2)` instead of 1, and a clamp to `[0, peak]` instead of `saturate`.
+  - RCAS gets an HDR variant: peak `P^(1/2.2)` instead of 1, and a clamp to `[0, peak]` instead of `saturate`. (Since
+    0.51.1 the peak is each channel's highest tap, from 1 to `P^(1/2.2)`: "RCAS under paper white" below.)
   - FSR 3 keeps its LDR build. Values go up to `P^(1/2.2)` (2.07 at P = 4.93, 2.85 at P = 10). Phase 2 checks the
     highlights for ghosting, and falls back to (c)'s fold while FSR 3 runs if they do.
 - **The scene's composite is blitted into the frame,** as into the swapchain today, but the frame is RGBA16F.
@@ -871,7 +872,8 @@ Below the estimate above; see the CHANGELOG's 0.17.0 entry for the percentiles.
   - **Captures and copies:** frame-format exact; an SDR target's fold equals the CPU fold within 1 code; the RGBA8
     read-back equals the clamp.
   - **Views:** the views smoke in simulate mode passes, both views lifted the same.
-  - **RCAS:** the HDR variant at P = 1 equals the SDR RCAS within 1 code.
+  - **RCAS:** the HDR variant at P = 1 equals the SDR RCAS within 1 code. (Since 0.51.1 at any P, where every tap is at
+    or under 1.)
 - **A real HDR display:** not on this PC. Windows reports no HDR capability for its monitor path.
 
 ### macOS/Metal
@@ -1278,6 +1280,41 @@ automatic peak failing):
       window's check follows what its real display reports. The CPU test checks the rule itself.
     - Re-checked on Windows: `check.ps1` 59/59, the Swift suite, the ten identity runs (0 px) and no shader byte
       changed; the HDR tests pass clang `-Werror` with `__APPLE__`. The Mac re-run is the candidate's.
+
+## RCAS under paper white (0.51.1)
+
+Asked for by v2 (2026-12-30), whose HDR frames showed next to nothing above paper white but the edges FSR's sharpening
+had made.
+
+- **What was wrong:** phase 1 gave RCAS the tail's peak in place of 1. RCAS sharpens as far as the peak allows, so where
+  SDR's lobe closes as a tap nears white, HDR's stayed open. A white pixel with two white and two dark neighbours stayed
+  at 255 in SDR and went to 282 at 400/800 nits; and the dark side of such an edge went darker than SDR's, which no clamp
+  of the result would have undone. So values under the knee were SDR's only up to RCAS.
+- **The rule:** each channel's peak is its highest tap, never less than 1 nor more than `P^(1/2.2)`. With every tap at or
+  under 1 it is SDR's RCAS to the letter, at any P. A tap above 1 leaves its channel no room, so the lobe is 0 and the
+  pixel passes as it is. The lobe goes to 0 as a tap nears 1 from below as well, so nothing jumps there.
+- **What it costs the picture:** a pixel beside a real highlight isn't sharpened, as one beside white isn't in SDR.
+- **Not taken:** CAS-HDR's clamp (item 13 above) on the old lobe. It stops the bright side and leaves the dark one.
+- **In v2** (a build of 2026-12-30, 1920 x 1080, High, FSR 3 at 0.67, 400/800 nits, the same steps), the share of the
+  picture over 420 nits, with the old shader, with the new one, and at native resolution without RCAS:
+
+  | Frame | 0.51.0 | 0.51.1 | native |
+  | --- | --- | --- | --- |
+  | k-magpie 800 | 0.294 % | 0.035 % | 0.044 % |
+  | k-magpie 1500 | 0.190 % | 0.056 % | 0.062 % |
+  | k-parthenon 700 | 0.045 % | 0.007 % | 0.006 % |
+  | k-parthenon 1600 | 0.227 % | 0.059 % | 0.055 % |
+  | o-rival 600 | 0.080 % | 0.043 % | 0.037 % |
+  | o-rival 1200 | 0.262 % | 0.083 % | 0.056 % |
+  | t-wildcat 800 | 0.349 % | 0.202 % | 0.224 % |
+  | t-wildcat 1800 | 0.579 % | 0.497 % | 0.501 % |
+
+  What is left is that build's own lights.
+- **Tests:** `btbh_gpu_hdr_test` (the CPU reference `btbh_hdr_rcas_pixel` against SDR's RCAS, across white, beside
+  highlights), `btbh_gpu_hdr_smoke` (the shader itself against the reference and against SDR's shader; white and black
+  edges under FSR 1 and FSR 3 with nothing above white and the picture of P = 1; a highlight's brightness kept). With
+  0.51.0's shader both parts of the smoke fail.
+- SDR's `production_upscale_fsr_rcas.frag` keeps its bytes (SPIR-V and MSL).
 
 ## Sources
 

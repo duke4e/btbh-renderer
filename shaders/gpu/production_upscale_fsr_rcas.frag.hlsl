@@ -14,10 +14,14 @@ cbuffer UpscaleUniforms : register(b0, space3)
 #endif
 };
 
+// How bright sharpening may make a channel. SDR: 1. HDR (since 0.51.1): its highest tap, but never less than paper white
+// (1) nor more than the tail's peak. So where every tap is at or under white this is SDR's RCAS to the letter, and beside
+// a highlight the lobe is 0 and the pixel passes as it is: no edge under white is sharpened past it (btbh_hdr_rcas_pixel
+// in btbh_gpu_hdr.h is the reference).
 #if BTBH_HDR_OUTPUT
-#define RCAS_PEAK hdr_peak.x
-#define RCAS_PEAK4 (4.0f * hdr_peak.x)
-#define RCAS_CLAMP(value) clamp(value, 0.0f, hdr_peak.x)
+#define RCAS_PEAK peak
+#define RCAS_PEAK4 (4.0f * peak)
+#define RCAS_CLAMP(value) clamp(value, 0.0f, peak)
 #else
 #define RCAS_PEAK 1.0f
 #define RCAS_PEAK4 4.0f
@@ -54,6 +58,9 @@ float4 main(FragmentInput input) : SV_Target0
 
     const float3 minimum = min(min(b, d), min(f, h));
     const float3 maximum = max(max(b, d), max(f, h));
+#if BTBH_HDR_OUTPUT
+    const float3 peak = clamp(max(maximum, e), 1.0f, hdr_peak.x);
+#endif
     // How far the lobe may go before the result leaves [0, RCAS_PEAK] in any channel.
     const float3 hit_minimum = min(minimum, e) / max(4.0f * maximum, 1e-5f);
     const float3 hit_maximum = (RCAS_PEAK - max(maximum, e)) / min(4.0f * minimum - RCAS_PEAK4, -1e-5f);
