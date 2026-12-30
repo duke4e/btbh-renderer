@@ -9,7 +9,9 @@ All notable changes to this project are documented here. The format follows
 ## [0.51.1] — 2026-12-30
 
 0.51.1: in HDR, sharpening no longer makes an edge brighter than paper white, asked for by Be The Bullet Hell v2. One of
-the 214 compiled shader files changes (`production_upscale_fsr_rcas_hdr.frag`); no API or struct change.
+the 214 compiled shader files changes (`production_upscale_fsr_rcas_hdr.frag`); no API or struct change. The renderer's
+check on the candidate `2dd155645` (`check.ps1`, Windows, Vulkan, RTX 3070 Ti): 105/105, 214 shaders. Not run on a Mac,
+nor seen on an HDR display: v2's frames below are read back from simulated HDR10.
 
 - **RCAS, the sharpening after FSR 1 and FSR 3, in HDR output** took the display's peak as its limit where SDR takes
   white. An edge between white and something darker was sharpened past white (255 to 282 at 400/800 nits), and its dark
