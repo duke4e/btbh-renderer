@@ -10,12 +10,13 @@ All notable changes to this project are documented here. The format follows
 
 0.51.2: the sun's glints on `PIXEL_WATER` no longer lie in a grid, reported by Tyrian3D (issue 2). 60 of the 214
 compiled shader files change (the lit `production_model*.frag` that hold the surface; the lean and unlit ones don't); no
-API or struct change.
+API or struct change. The renderer's check on the candidate `83acd2d42` (`check.ps1`, Windows, Vulkan, RTX 3070 Ti):
+105/105, 214 shaders. Not run on a Mac, where the grid was first seen.
 
 - **`BTBH_GPU_SCENE_SURFACE_PIXEL_WATER`** drew the sun's highlights on its chop's three waves. Those cross in a regular
   lattice, so wherever a large stretch of water reflects the sun it showed rows and columns of pale blocks, 10 to 15
   pixels each in Tyrian3D. It wasn't aliasing: fading the highlights by the pixel's footprint, as the issue proposes,
-  dims the grid and leaves it.
+  would dim the grid and leave it.
 - The highlights now lie on seven waves of their own, as steep together as the three, fanned out and bent by the swell. In
   Tyrian3D's SAVARA (its own build with only this shader changed on its 0.27.0; 1920 x 1080) the grid is gone, still and
   in motion, and the glare is as bright as before (17.7 and 17.8 levels on average).
