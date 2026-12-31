@@ -539,6 +539,25 @@ void add_wave(float2 position, float2 direction, float amplitude, float waveleng
     gradient += direction * (amplitude * k * cos(phase));
 }
 
+// The chop the sun's glints lie on (surface_variant 9, apply_surface), as its slope. The chop's own three waves cross in
+// a regular lattice, and a sharp highlight on them drew it: rows and columns of pale blocks over all the water that
+// reflects the sun (until 0.51.2; found by Tyrian3D). Seven waves as steep together, fanned out by the golden angle and
+// bent by the swell under them, don't come round again anywhere in a picture.
+float2 btbh_glint_chop(float2 position, float swell, float time)
+{
+    const float2 bent = position + float2(3.0f, -2.1f) * swell;
+    float height = 0.0f;
+    float2 gradient = float2(0.0f, 0.0f);
+    add_wave(bent, float2(0.9394f, 0.3429f), 0.215f, 13.00f, 3.13f, time, height, gradient);
+    add_wave(bent, float2(-0.9243f, 0.3817f), 0.189f, 11.43f, 3.33f, time, height, gradient);
+    add_wave(bent, float2(0.4237f, -0.9058f), 0.166f, 10.05f, 3.55f, time, height, gradient);
+    add_wave(bent, float2(0.2994f, 0.9541f), 0.146f, 8.83f, 3.79f, time, height, gradient);
+    add_wave(bent, float2(-0.8653f, -0.5013f), 0.129f, 7.76f, 4.04f, time, height, gradient);
+    add_wave(bent, float2(0.9766f, -0.2149f), 0.113f, 6.83f, 4.31f, time, height, gradient);
+    add_wave(bent, float2(-0.5750f, 0.8182f), 0.099f, 6.00f, 4.60f, time, height, gradient);
+    return gradient;
+}
+
 // The pixel water's mask (the ORM texture's blue channel, a texel a game pixel) smooth: interpolated
 // between its texels (wrapping, as the ring textures do) and cut at a half with an edge about a screen
 // pixel soft, so a shore runs smoothly across the pixels rather than in their steps.
@@ -776,6 +795,7 @@ struct BTBHPixelWaves
     float chop;
     float2 gradient;
     float2 chop_gradient;
+    float2 glint_chop;
 };
 
 BTBHPixelWaves btbh_pixel_waves(float2 position, float time)
@@ -794,6 +814,7 @@ BTBHPixelWaves btbh_pixel_waves(float2 position, float time)
     waves.chop = chop;
     waves.gradient = gradient;
     waves.chop_gradient = chop_gradient;
+    waves.glint_chop = btbh_glint_chop(position, swell, time);
     return waves;
 }
 #endif
@@ -1114,6 +1135,7 @@ void apply_surface(
             waves.chop = btbh_water_flow_blend(waves0.chop, waves1.chop, btbh_flow.weight);
             waves.gradient = btbh_water_flow_blend(waves0.gradient, waves1.gradient, btbh_flow.weight);
             waves.chop_gradient = btbh_water_flow_blend(waves0.chop_gradient, waves1.chop_gradient, btbh_flow.weight);
+            waves.glint_chop = btbh_water_flow_blend(waves0.glint_chop, waves1.glint_chop, btbh_flow.weight);
         }
         else
         {
@@ -1125,6 +1147,7 @@ void apply_surface(
         const float chop = waves.chop;
         const float2 gradient = waves.gradient;
         const float2 chop_gradient = waves.chop_gradient;
+        const float2 glint_chop = waves.glint_chop;
 #else
         // Long swell and shorter chop; the chop alone makes the fine foam.
         float swell = 0.0f, chop = 0.0f;
@@ -1135,15 +1158,20 @@ void apply_surface(
         add_wave(position, normalize(float2(-0.94f, -0.33f)), 0.30f, 13.0f, 2.80f, time, chop, chop_gradient);
         add_wave(position, normalize(float2(0.85f, -0.52f)), 0.22f, 8.5f, 3.60f, time, chop, chop_gradient);
         add_wave(position, normalize(float2(0.10f, 0.99f)), 0.16f, 6.0f, 4.40f, time, chop, chop_gradient);
+        const float2 glint_chop = btbh_glint_chop(position, swell, time);
 #endif
         // Far away (more water per screen pixel) the fine detail would alias into stripes and
         // a haze of sparkles: it fades out, and the highlights soften.
         const float footprint = length(fwidth(position));
         const float fine = saturate(1.6f - footprint * 0.9f);
         const float2 slope = gradient * 0.16f + chop_gradient * (0.09f * fine);
-        // The swell and chop alone (smooth), for the sun's glints, and how much it changes from one screen pixel
-        // to the next.
-        const float3 glint_normal = stable_normalize(float3(-slope.x, 1.0f, -slope.y), float3(0.0f, 1.0f, 0.0f));
+        // The swell and a chop of their own (smooth), for the sun's glints, and how much it changes from one screen
+        // pixel to the next.
+        const float2 glint_slope = gradient * 0.16f + glint_chop * (0.09f * fine);
+        const float3 glint_normal = stable_normalize(
+            float3(-glint_slope.x, 1.0f, -glint_slope.y),
+            float3(0.0f, 1.0f, 0.0f)
+        );
         const float3 normal_change = fwidth(glint_normal);
         if (mask > 0.0f)
         {

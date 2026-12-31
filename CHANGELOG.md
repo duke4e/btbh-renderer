@@ -6,6 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.51.2] — 2026-12-31
+
+0.51.2: the sun's glints on `PIXEL_WATER` no longer lie in a grid, reported by Tyrian3D (issue 2). 60 of the 214
+compiled shader files change (the lit `production_model*.frag` that hold the surface; the lean and unlit ones don't); no
+API or struct change.
+
+- **`BTBH_GPU_SCENE_SURFACE_PIXEL_WATER`** drew the sun's highlights on its chop's three waves. Those cross in a regular
+  lattice, so wherever a large stretch of water reflects the sun it showed rows and columns of pale blocks, 10 to 15
+  pixels each in Tyrian3D. It wasn't aliasing: fading the highlights by the pixel's footprint, as the issue proposes,
+  dims the grid and leaves it.
+- The highlights now lie on seven waves of their own, as steep together as the three, fanned out and bent by the swell. In
+  Tyrian3D's SAVARA (its own build with only this shader changed on its 0.27.0; 1920 x 1080) the grid is gone, still and
+  in motion, and the glare is as bright as before (17.7 and 17.8 levels on average).
+- `btbh_gpu_water_flow_smoke` checks it, without a flow and in one: moved over itself, the glints' pattern is at most
+  0.44 like itself (the grid: 0.80; the check fails over 0.6).
+- The rest of the water (its colour, waves, foam, shores) doesn't change, nor does any other surface. A game that draws
+  no `PIXEL_WATER` sees no change; of the known ones only Tyrian3D draws it.
+- Cost: under 0.05 ms for a 1920 x 1080 screen full of it (RTX 3070 Ti), within what two runs differ by.
+
 ## [0.51.1] — 2026-12-30
 
 0.51.1: in HDR, sharpening no longer makes an edge brighter than paper white, asked for by Be The Bullet Hell v2. One of

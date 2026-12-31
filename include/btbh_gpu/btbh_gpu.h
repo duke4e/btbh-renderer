@@ -11,7 +11,7 @@ extern "C" {
 /* The version of this API (semver, COORDINATION.md); release tags are v<major>.<minor>.<patch>. */
 #define BTBH_GPU_VERSION_MAJOR 0
 #define BTBH_GPU_VERSION_MINOR 51
-#define BTBH_GPU_VERSION_PATCH 1
+#define BTBH_GPU_VERSION_PATCH 2
 
 #define BTBH_GPU_DRIVER_NAME_CAPACITY 32u
 /* Lamps (street lamps, car headlights) a scene draw weighs per pixel (BTBHGPUSceneLighting.lamp_*). */
@@ -695,7 +695,8 @@ typedef enum BTBHGPUSceneSurfaceVariant {
     // shows in it. The mask is read by texel and wraps, whatever the texture's wrap mode. Before
     // 0.47.2, with a texture whose width or height isn't a power of two, the mask at a coordinate
     // below half a texel (or below 0) could be read from another texel (seen on NVIDIA's Vulkan
-    // driver): a line of water or shore where the texture comes round.
+    // driver): a line of water or shore where the texture comes round. Before 0.51.2 the highlights lay
+    // in a regular grid of pale blocks wherever a large stretch of water reflects the sun.
     BTBH_GPU_SCENE_SURFACE_PIXEL_WATER = 9,
     /* Screen-space refraction: drawn after every other batch, depth-tested without writing depth, it shows
      * the scene as it was before the first refracting batch, seen through a flowing displacement. Needs

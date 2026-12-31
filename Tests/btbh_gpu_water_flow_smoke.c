@@ -34,6 +34,9 @@
  * - PIXEL_WATER's mask below a coordinate of 0 (since 0.47.2, found by Tyrian3D): with a mask whose sizes aren't
  *   powers of two (50 x 44), the plane (its coordinate -1.5..1.5) draws as with its coordinate two whole textures on
  *   (0.5..3.5).
+ * - PIXEL_WATER's glints, from straight above (since 0.51.2, found by Tyrian3D): what the sun's highlights add to the
+ *   picture doesn't repeat. Moved over itself by 5 to 16 units of the water's scale it is less than 0.6 like itself
+ *   (0.44; the grid until then: 0.80), without a flow and with a moving one.
  * - Refusals through the present, naming the batch and water_flow: the map NULL, sRGB, a 2D array, another window's;
  *   world_to_uv, speed_scale, period, strength, foam, time not finite, period 0; flags, reserved; a flow beside a
  *   world-detail texture or a table with map_layers; on a refracting batch; with either cover bit (the window without
@@ -1279,6 +1282,122 @@ static void check_mask_wrap(SmokeWindow *smoke) {
     btbh_gpu_texture_destroy(mask);
 }
 
+/* How much a picture (TARGET_SIZE square) repeats: the most it is like itself (their correlation) moved by from `low` to
+   `high` pixels any way, its broad light and dark (a mean of 41 pixels square) taken out. */
+static double picture_repeats(const float *picture, uint32_t low, uint32_t high) {
+    static float fine[TARGET_SIZE][TARGET_SIZE];
+    const int32_t size = (int32_t)TARGET_SIZE, reach = 20;
+    for (int32_t y = 0; y < size; ++y) {
+        for (int32_t x = 0; x < size; ++x) {
+            const int32_t y0 = SDL_max(y - reach, 0), y1 = SDL_min(y + reach, size - 1);
+            const int32_t x0 = SDL_max(x - reach, 0), x1 = SDL_min(x + reach, size - 1);
+            double sum = 0.0;
+            for (int32_t j = y0; j <= y1; ++j) {
+                for (int32_t i = x0; i <= x1; ++i) {
+                    sum += picture[j * size + i];
+                }
+            }
+            fine[y][x] = picture[y * size + x] - (float)(sum / ((y1 - y0 + 1) * (x1 - x0 + 1)));
+        }
+    }
+    double most = -1.0;
+    for (int32_t dy = 0; dy <= (int32_t)high; ++dy) {
+        for (int32_t dx = -(int32_t)high; dx <= (int32_t)high; ++dx) {
+            const int32_t distance = dx * dx + dy * dy;
+            if (distance < (int32_t)(low * low) || distance > (int32_t)(high * high) || (dy == 0 && dx < 0)) {
+                continue;
+            }
+            double both = 0.0, first = 0.0, second = 0.0;
+            for (int32_t y = 0; y < size - dy; ++y) {
+                for (int32_t x = SDL_max(-dx, 0); x < size - SDL_max(dx, 0); ++x) {
+                    const double a = fine[y][x], b = fine[y + dy][x + dx];
+                    both += a * b;
+                    first += a * a;
+                    second += b * b;
+                }
+            }
+            most = SDL_max(most, both / sqrt(SDL_max(first * second, 1.0e-12)));
+        }
+    }
+    return most;
+}
+
+/* PIXEL_WATER's sun glints don't lie in a grid (since 0.51.2, found by Tyrian3D: the chop's three waves cross in a
+   lattice, and its highlights drew rows and columns of pale blocks). The water from straight above and far away, the sun
+   overhead: 32 units of its scale across the picture, all of it reflecting the sun; the plane rough and without its
+   textures, whose own sparkle would hide the pattern. */
+static void check_glints(SmokeWindow *smoke) {
+    static const uint8_t water[4] = { 255u, 255u, 255u, 255u };
+    BTBHGPUTextureReport texture_report;
+    memset(&texture_report, 0, sizeof(texture_report));
+    BTBHGPUTexture *mask = btbh_gpu_window_texture_create_rgba8_ex(smoke->window, water, 1u, 1u, 0u,
+        BTBH_GPU_TEXTURE_FILTER_LINEAR, BTBH_GPU_TEXTURE_WRAP_REPEAT, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR,
+        &texture_report);
+    assert(mask != NULL);
+    BTBHGPUTexture *map = uniform_flow(smoke->window, 200u, 128u, 0u, 255u);
+    const Options options = { .name = "glints", .shadows = SHADOWS_NONE, .surface = SURFACE_PIXEL_WATER };
+    const float across = 32.0f;
+    const float eye[3] = { 0.0f, 200.0f, 0.2f };
+    const float centre[3] = { 0.0f, 0.0f, 0.0f };
+    const float rcp = 1.0f / (PLANE_HALF * 0.98f);
+    const float orthographic[16] = {
+        rcp, 0.0f, 0.0f, 0.0f,
+        0.0f, rcp, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f / (150.0f - 250.0f), 0.0f,
+        0.0f, 0.0f, 150.0f / (150.0f - 250.0f), 1.0f,
+    };
+    static Scene scene;
+    static float glints[TEXELS];
+    double worst = 0.0;
+    for (uint32_t flowing = 0u; flowing < 2u; ++flowing) {
+        for (uint32_t moment = 0u; moment < 4u; ++moment) {
+            BTBHGPUSceneWaterFlow flow = plane_flow(map, 1.0f, 2.0f, 0.5f);
+            flow.time = 0.4f * (float)moment;
+            uint8_t *pictures[2];
+            for (uint32_t sun = 0u; sun < 2u; ++sun) {
+                build_scene(smoke, &options, flowing != 0u ? &flow : NULL, 0.0f, 0.0f, &scene);
+                scene.batch_count = scene.plane_batch + 1u; /* (without the box in the water) */
+                scene.camera = look_at(eye, centre, 1.0f, 1.0f, orthographic);
+                scene.lighting.directional_x = 0.0f;
+                scene.lighting.directional_y = -1.0f;
+                scene.lighting.directional_z = 0.0f;
+                BTBHGPUSceneGeometryBatch *plane = &scene.batches[scene.plane_batch];
+                plane->albedo_texture = NULL;
+                plane->normal_texture = NULL;
+                plane->roughness = 1.0f;
+                plane->orm_texture = mask;
+                plane->surface_time = 7.3f + 11.9f * (float)moment;
+                plane->surface_parameters0[0] = 2.0f * PLANE_HALF * 0.98f / across;
+                plane->surface_parameters0[1] = sun != 0u ? 1.0f : 1.0e-5f;
+                plane->surface_parameters0[2] = 900.0f;
+                pictures[sun] = render(smoke, &scene);
+            }
+            double mean = 0.0;
+            for (uint32_t index = 0u; index < TEXELS; ++index) {
+                glints[index] = (float)pictures[1][index * 4u + 1u] - (float)pictures[0][index * 4u + 1u];
+                mean += glints[index];
+            }
+            mean /= TEXELS;
+            if (moment == 0u) {
+                dump(options.name, flowing != 0u ? "flow" : "still", pictures[1]);
+            }
+            const double texels_per_unit = (double)TARGET_SIZE / across;
+            const double repeats = picture_repeats(glints, (uint32_t)(5.0 * texels_per_unit),
+                (uint32_t)(16.0 * texels_per_unit));
+            printf("PIXEL_WATER's glints%s, moment %u: %.1f levels on average, %.2f like themselves elsewhere\n",
+                flowing != 0u ? " in a flow" : "", moment, mean, repeats);
+            assert(mean > 4.0); /* (the sun is there) */
+            worst = SDL_max(worst, repeats);
+            free(pictures[0]);
+            free(pictures[1]);
+        }
+    }
+    printf("PIXEL_WATER's glints: at most %.2f like themselves elsewhere (the grid before 0.51.2: 0.80)\n", worst);
+    assert(worst < 0.6);
+    btbh_gpu_texture_destroy(map);
+    btbh_gpu_texture_destroy(mask);
+}
+
 static void expect_refused(SmokeWindow *smoke, Scene *scene, const char *what, const char *needle) {
     BTBHGPUSceneReport report;
     const BTBHGPUResult result = render_with(smoke, scene, &report);
@@ -1961,6 +2080,7 @@ int main(void) {
         check_moving(&smoke);
         check_foam(&smoke);
         check_mask_wrap(&smoke);
+        check_glints(&smoke);
         static SmokeWindow other;
         open_smoke_window(&other, device, "BTBH water flow smoke (another window)", BTBH_GPU_SMOKE_SHADER_DIR);
         check_refusals(&smoke, &other);
