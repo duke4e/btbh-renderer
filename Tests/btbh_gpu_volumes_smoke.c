@@ -1523,7 +1523,7 @@ static void check_in_quality(SmokeWindow *smoke, InScene *scene, FieldTexture *c
     fields.textures[0][0] = current;
     fields.textures[0][1] = previous;
     fields.fields = analytic->fields;
-    Grid read = {{0u, 0u, 0u}, NULL, NULL, NULL, NULL};
+    Grid read = {{0u, 0u, 0u}, NULL, NULL, NULL, NULL, NULL};
     const bool grid_tier = quality >= BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
     if (grid_tier) {
         read = read_grid(smoke, 0u);
@@ -4189,7 +4189,7 @@ static void check_before_fogged(SmokeWindow *smoke, LayerScene *scene, FieldText
     fields.textures[0][0] = current;
     fields.textures[0][1] = previous;
     const bool grid_tier = quality >= BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
-    Grid read = {{0u, 0u, 0u}, NULL, NULL, NULL, NULL};
+    Grid read = {{0u, 0u, 0u}, NULL, NULL, NULL, NULL, NULL};
     if (grid_tier) {
         read = read_grid(smoke, 0u);
     }
@@ -4387,7 +4387,7 @@ static void check_before_soft(SmokeWindow *smoke, LayerScene *scene, FieldTextur
             Errors control[2] = {{0.0, 0u, 0u}, {0.0, 0u, 0u}};
             float *media[2] = {NULL, NULL};
             for (uint32_t view = 0u; view <= split; ++view) {
-                Grid read = {{0u, 0u, 0u}, NULL, NULL, NULL, NULL};
+                Grid read = {{0u, 0u, 0u}, NULL, NULL, NULL, NULL, NULL};
                 if (quality >= BTBH_GPU_SCENE_VOLUME_QUALITY_LOW) {
                     read = read_grid(smoke, view);
                 }

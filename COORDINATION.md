@@ -99,6 +99,8 @@ Checks run on the machines, not on a hosted service. Before every tag the coordi
 tests, the public headers on their own as C11 and C++17), compiles CHIMERA against the candidate
 (`BTBH_RENDERER_DIR` pointed at it, a separate `CARGO_TARGET_DIR`) and the Swift layer
 (`swift build --target BTBHRendererGPU`). When a release touches shaders or anything platform-specific, the
-Mac session runs `tools/check.sh` (adds metallib) on the candidate and reports on its issue before the tag.
+Mac session runs `tools/check.sh` (adds metallib) on the candidate and reports on its issue before the tag. Since
+2027-01-01 the coordinator can also start it from the Windows PC, over ssh on the M4 Mac, in the line all projects share
+there (`BTBH_CHECK_JOBS` 9 of its 12 cores, `SDL_MAC_BACKGROUND_APP=1` so that the tests don't take the screen's focus).
 The tag's message records what ran where.
 - Handoffs between the machines are files in `docs/handoff/` plus a GitHub issue that links them.

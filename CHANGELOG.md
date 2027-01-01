@@ -6,12 +6,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+Tests and tools only; the library and the shaders are 0.51.2's.
+
+- `tools/check.sh` on the Mac (M4 Pro, macOS 27.3, Xcode 27.3, Metal with its API validation on), 2027-01-01, on 0.51.2
+  with the two changes below: 105/105, 3 of them skipped (the two TAAU smokes and `btbh_gpu_fsr3_motion_smoke`: neither
+  upscaler runs on Metal), 214 shaders, 205 metallibs, 5 min 22 s. It stands for the Mac checks that were
+  left open from 0.47.0 to 0.51.2.
+- `btbh_gpu_volumes_smoke` didn't compile with clang from 0.51.0 to 0.51.2 (three initializers without the new field), so
+  `tools/check.sh` stops there on those tags. The library and the shaders build.
+- `tools/check.sh` takes `BTBH_CHECK_JOBS`, the build's parallel jobs, for a machine someone else uses too.
+
 ## [0.51.2] — 2026-12-31
 
 0.51.2: the sun's glints on `PIXEL_WATER` no longer lie in a grid, reported by Tyrian3D (issue 2). 60 of the 214
 compiled shader files change (the lit `production_model*.frag` that hold the surface; the lean and unlit ones don't); no
 API or struct change. The renderer's check on the candidate `83acd2d42` (`check.ps1`, Windows, Vulkan, RTX 3070 Ti):
-105/105, 214 shaders. Not run on a Mac, where the grid was first seen.
+105/105, 214 shaders. Not run on a Mac, where the grid was first seen (run there on 2027-01-01: passes, the glints'
+check at 0.44 as on Windows).
 
 - **`BTBH_GPU_SCENE_SURFACE_PIXEL_WATER`** drew the sun's highlights on its chop's three waves. Those cross in a regular
   lattice, so wherever a large stretch of water reflects the sun it showed rows and columns of pale blocks, 10 to 15

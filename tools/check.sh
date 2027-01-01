@@ -16,7 +16,8 @@ build=${1:-"${TMPDIR:-/tmp}/btbh-renderer-check"}
 
 generator="Unix Makefiles"
 if command -v ninja >/dev/null 2>&1; then generator=Ninja; fi
-jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+# BTBH_CHECK_JOBS: the build's parallel jobs, for a machine someone else uses too; all cores without it.
+jobs=${BTBH_CHECK_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}
 
 # macOS only (since 0.21.0): one deployment target for the C, C++ and Objective-C the build compiles and links, 11.0,
 # because SDL_shadercross sets 11.0 in its own directory: SDL3-static (the vendored libSDL3.a), assimp, the core and
