@@ -10,7 +10,10 @@ All notable changes to this project are documented here. The format follows
 
 0.52.0: a limit on how bright a surface's own light gets, pixel by pixel, asked for by Be The Bullet Hell v2 for its lamps
 in HDR. 76 of the 214 compiled shader files change (the lit `production_model*.frag`). Without the new call every
-frame is as with 0.51.2, to the byte.
+frame is as with 0.51.2, to the byte. The renderer's check on the candidate `d6d93c851` (`check.ps1`, Windows, Vulkan, RTX
+3070 Ti): 105/105, 214 shaders. On the Mac (M4 Pro, macOS 27.3, Metal with its API validation on; `tools/check.sh`):
+105/105, 3 of them skipped as before, 214 shaders, 205 metallibs; the Swift suite with the GPU tests: 317 passed, 0 failed,
+1 skipped, in both build systems.
 
 - **`btbh_gpu_window_scene_set_emission_limit`** (`BTBHGPUSceneEmissionLimit`: `knee`, `limit`), for the lit batches with
   `BTBH_GPU_SCENE_BATCH_FLAGS3_EMISSION_LIMIT` (bit 1 of `flags3`). A pixel whose strongest channel is at most the knee
@@ -29,6 +32,8 @@ frame is as with 0.51.2, to the byte.
   light is the formula's to the byte, and the street round a limited lamp keeps its light. The 35 pictures it compares
   with 0.51.2's are the same. Not tried in the game; its cost (one test a pixel for the batches without the bit) not
   measured.
+- The Mac's 105 are two runs: the whole check on `8ba1b8fec`, where `btbh_gpu_scene_cel_look_smoke` failed (it expected bit
+  1 of `flags3`, now the limit's, to be refused), and that test again on `d6d93c851`, which corrects it and nothing else.
 
 Since 0.51.2, tests and tools:
 
