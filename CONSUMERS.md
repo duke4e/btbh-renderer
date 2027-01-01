@@ -12,7 +12,7 @@ this current; a game's session asks (an issue) when something here changes. Rule
 | Consumes through | git submodule `City Generator (r3d)/Vendor/BTBHRenderer`, SwiftPM `.package(path:)`; products `BTBHRenderer`, `BTBHRendererGPU` | `crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from `BTBH_RENDERER_DIR` (default `../btbh-renderer`), bindgen over `btbh_gpu.h` | git submodule `external/btbh-renderer`; its CMake globs `src/gpu/*.c` into a static `btbh_gpu` | `v2/crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from the checkout `v2/renderer.pin` names (`BTBH_RENDERER_DIR` overrides it), bindgen over `btbh_gpu.h` |
 | Native deps | renderer's CMake (`build-gpu-game.ps1/.sh`, `build-gpu-game-linux.sh`): SDL3 static, Assimp, shadercross | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/build_prebuilt.ps1`) | system SDL3, Assimp, zlib | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/stage_prebuilt.py`) |
 | Shaders | renderer's CMake → SPIR-V / metallib staged into `GPUShaders/` | `tools/build_shaders.py` (shadercross → SPIR-V in `assets-cache/shaders`), list read from the renderer's `CMakeLists.txt` | its CMake: shadercross → SPIR-V → MSL → `xcrun metal` metallib, list read from the renderer's `CMakeLists.txt` | `v2/tools/build_shaders.py` |
-| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.51.1` (tag `v0.51.1`; CHIMERA `1922436c`, 2026-12-31) | submodule at `e5df5f83` (branch `tyrian3d/0.27.0-water-glints`: tag `v0.27.0` and 0.51.2's fix; Tyrian3D `b71ca5f7`, 2026-12-31) | `v2/renderer.pin` → `../../btbh-renderer-v0.51.1` (tag `v0.51.1`; BTBH `d886a7d76`, 2027-01-01) |
+| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.51.1` (tag `v0.51.1`; CHIMERA `1922436c`, 2026-12-31) | submodule at `e5df5f83` (branch `tyrian3d/0.27.0-water-glints`: tag `v0.27.0` and 0.51.2's fix; Tyrian3D `b71ca5f7`, 2026-12-31) | `v2/renderer.pin` → `../../btbh-renderer-v0.52.0` (tag `v0.52.0`; BTBH `15b748e05`, 2027-01-01) |
 
 ## Features used
 
@@ -784,9 +784,12 @@ not checked on the Mac). Its submodule points at the branch `tyrian3d/0.27.0-wat
 
 In 0.52.0 (`v0.52.0`, 2027-01-01; the lit `production_model*.frag` files change): a limit on how bright a surface's own
 light gets, pixel by pixel (`btbh_gpu_window_scene_set_emission_limit`, `BTBH_GPU_SCENE_BATCH_FLAGS3_EMISSION_LIMIT`,
-`BTBH_GPU_SCENE_HAS_EMISSION_LIMIT`), asked for by v2 for its lamps in HDR. For v2: in HDR set knee 1.0 and limit 2.0,
-both divided by the exposure, put the bit on the bodies' batches and take its own scale off their lamps; in SDR leave the
-call out. Without the call every frame is as before; CHIMERA, v1 and Tyrian3D need only a rebuild.
+`BTBH_GPU_SCENE_HAS_EMISSION_LIMIT`), asked for by v2 for its lamps in HDR. v2 has it since `15b748e05`, on the army's bodies
+and in HDR only: knee 1.0, limit 1.53 by night and 1.35 by day, over the exposure (not the 2.0 it had asked for, since a
+lamp's glow and the scene's light come on top). Its own account (`v2/docs/renderer-0.52.0.md`; simulated HDR10, Windows):
+the middle one of the faint lamps went from 184 to 337 nits, the hottest hold at 675 to 753; SDR is the same to the byte;
+the frame time is too (12.17 and 12.18 ms at 3840 x 2160). Without the call every frame is as before; CHIMERA, v1 and
+Tyrian3D need only a rebuild.
 
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
