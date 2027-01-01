@@ -12,6 +12,9 @@ Tests and tools only; the library and the shaders are 0.51.2's.
   with the two changes below: 105/105, 3 of them skipped (the two TAAU smokes and `btbh_gpu_fsr3_motion_smoke`: neither
   upscaler runs on Metal), 214 shaders, 205 metallibs, 5 min 22 s. It stands for the Mac checks that were
   left open from 0.47.0 to 0.51.2.
+- The Swift suite there with the GPU tests (`BTBH_ENABLE_GPU_TESTS=1`, Swift 6.4.4): 317 passed, 0 failed, 1 skipped (as
+  before), in both build systems. Since 0.50.0 one test had failed, `testSurfaceDetailReachesTheSceneMaterialAndShader`:
+  it looks for a line of the wet ground's shader as it stood before. Only the test was wrong; it looks for today's.
 - `btbh_gpu_volumes_smoke` didn't compile with clang from 0.51.0 to 0.51.2 (three initializers without the new field), so
   `tools/check.sh` stops there on those tags. The library and the shaders build.
 - `tools/check.sh` takes `BTBH_CHECK_JOBS`, the build's parallel jobs, for a machine someone else uses too.

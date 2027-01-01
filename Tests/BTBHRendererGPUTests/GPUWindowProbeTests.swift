@@ -3677,7 +3677,9 @@ final class GPUWindowProbeTests: XCTestCase {
         // The wetness is the environment's, clamped to 0...1, and only the ground, paving and facade details (the
         // facade's weather too) take it.
         XCTAssertTrue(shader.contains("const float roughness = apply_surface_wetness("))
-        XCTAssertTrue(shader.contains("(pattern != 1u && pattern != 3u && pattern != 4u && pattern != 7u)"))
+        // (Two groups since 0.50.0: the level ground's look holds without any wetness, the walls' doesn't.)
+        XCTAssertTrue(shader.contains("const bool ground = (pattern == 1u || pattern == 4u) &&"))
+        XCTAssertTrue(shader.contains("const bool wall = wetness > 0.0f && (pattern == 3u || pattern == 7u);"))
         XCTAssertTrue(shader.contains("1.0f + 2.5f * saturate(surface_wetness.x)"))
         XCTAssertTrue(scene.contains("fragment_uniforms->surface_wetness[0] ="))
         // The clouds sit right after the wetness and shade the sun in both shadow variants.
