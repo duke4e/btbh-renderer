@@ -58,7 +58,7 @@
  *   detail 1) and tiles whose vertex normals lean (normal detail 0, v2's kit) spread over 40 levels without
  *   BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL and under 5 with it, the same at either normal detail, without a
  *   shadow, with the sun's and at a tenth of the size (a pixel 0.0036 units wide; 7f06c85cc's twins fall back to the
- *   tiles' leaning normals there); the bit is ignored without a look and with NO_CEL; flags3 bit 1 is refused.
+ *   tiles' leaning normals there); the bit is ignored without a look and with NO_CEL; an unknown flags3 bit is refused.
  * - The rim with the sun (decision 26): rim_sun_energy at the frame's sun draws the frame of 0; at twice it a rim
  *   between none and full; at a sun of 0 the frame without RIM, where 0 keeps the rim.
  * - BTBH_SMOKE_BENCH=1 (after the checks; =cel, the bench alone): eight coplanar screen-filling lit layers
@@ -2174,7 +2174,7 @@ static void check_face_normal(SmokeWindow *smoke) {
             uint8_t *no_cel_bit = render(smoke, &scene, &look);
             expect_same("the face bit with NO_CEL", off, no_cel_bit);
             scene.batches[0].flags &= (uint8_t)~BTBH_GPU_SCENE_BATCH_NO_CEL;
-            scene.batches[0].flags3 = (uint8_t)(BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL | (1u << 1));
+            scene.batches[0].flags3 = (uint8_t)(BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL | (1u << 7));
             BTBHGPUSceneReport report;
             assert(render_with(smoke, &scene, &report) == BTBH_GPU_INVALID_ARGUMENT);
             free(no_cel_bit);
@@ -2185,7 +2185,7 @@ static void check_face_normal(SmokeWindow *smoke) {
         free(face);
         free(blend);
     }
-    printf("face normal: ignored without a look and with NO_CEL; flags3 bit 1 refused\n");
+    printf("face normal: ignored without a look and with NO_CEL; flags3 bit 7 refused\n");
     set_look(smoke, NULL);
 }
 
