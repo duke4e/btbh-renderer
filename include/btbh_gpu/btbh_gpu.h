@@ -10,8 +10,8 @@ extern "C" {
 
 /* The version of this API (semver, COORDINATION.md); release tags are v<major>.<minor>.<patch>. */
 #define BTBH_GPU_VERSION_MAJOR 0
-#define BTBH_GPU_VERSION_MINOR 51
-#define BTBH_GPU_VERSION_PATCH 2
+#define BTBH_GPU_VERSION_MINOR 52
+#define BTBH_GPU_VERSION_PATCH 0
 
 #define BTBH_GPU_DRIVER_NAME_CAPACITY 32u
 /* Lamps (street lamps, car headlights) a scene draw weighs per pixel (BTBHGPUSceneLighting.lamp_*). */
@@ -2182,7 +2182,12 @@ enum {
      * a bit of a uniform word beside the look's own: no file and no pipeline more. A renderer before 0.45.0 ignores
      * the byte, and its draws band the blend as every 0.44.0 draw does: check
      * BTBH_GPU_SCENE_HAS_CEL_SHADING_OPTIONS. */
-    BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL = 1u << 0
+    BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL = 1u << 0,
+    /* The batch's own light takes the window's emission limit (btbh_gpu_window_scene_set_emission_limit, which says what
+     * it does; since 0.52.0). Without one it draws as without the bit. Ignored by unlit batches, lit particles, FX cards
+     * and refracting ones. 0.45.0 to 0.51.2 refuse the bit, older renderers ignore the byte: check
+     * BTBH_GPU_SCENE_HAS_EMISSION_LIMIT. */
+    BTBH_GPU_SCENE_BATCH_FLAGS3_EMISSION_LIMIT = 1u << 1
 };
 
 /* Defined when BTBHGPUSceneGeometryBatch.flags2 and BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK exist (since
@@ -6314,6 +6319,37 @@ BTBHGPUResult btbh_gpu_window_scene_set_wet_ground(
 );
 /* Defined when the wet ground call and its struct exist (since 0.50.0). */
 #define BTBH_GPU_SCENE_HAS_WET_GROUND 1
+
+/* A limit on how bright a surface's own light gets, pixel by pixel (since 0.52.0, asked for by Be The Bullet Hell v2): in
+   HDR a body's faint lamps keep their light while its hottest stay under the display's peak. It holds for the lit batches
+   with BTBH_GPU_SCENE_BATCH_FLAGS3_EMISSION_LIMIT, on all the light they give off by themselves: the emission (texture,
+   colour, energy, the instance's light) and what the surface variant and the surface detail add to it (lit panes, a
+   lamp's lens).
+   - knee, 0 and up: a pixel whose strongest channel e is at most this keeps its light.
+   - limit, above knee: what e comes near to however strong it is. Above the knee e becomes
+     knee + (limit - knee) * (1 - exp(-(e - knee) / (limit - knee))), and the other channels are scaled with it, so the
+     colour stays.
+   Both are in the scene's values, before the exposure: divide by it for a limit on what is shown.
+   The radiance cascades' source keeps the unlimited light, so the limited surface lights its surroundings as before. What
+   reads the picture (bloom, the screen-space reflections) sees the limited light. Zeroed: none. */
+typedef struct BTBHGPUSceneEmissionLimit {
+    float knee;
+    float limit;
+    float reserved[2]; /* 0 */
+} BTBHGPUSceneEmissionLimit;
+
+/* Sets it for the window's following presents and renders to targets, copied at the call, until the next; NULL: none.
+   BTBH_GPU_INVALID_ARGUMENT, keeping what it had: a NULL window, a knee below 0, a limit not above the knee (but both 0:
+   none), a value not finite, reserved not 0. No pipeline or texture depends on it, so it may change every frame. Shaders
+   from before 0.52.0 ignore it. report may be NULL. Call it on the thread that presents, between presents. */
+BTBHGPUResult btbh_gpu_window_scene_set_emission_limit(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneEmissionLimit *emission_limit,
+    BTBHGPUSceneReport *report
+);
+/* Defined when the emission limit's call, its struct and BTBH_GPU_SCENE_BATCH_FLAGS3_EMISSION_LIMIT exist (since
+   0.52.0). */
+#define BTBH_GPU_SCENE_HAS_EMISSION_LIMIT 1
 
 /* Defined when btbh_gpu_window_scene_set_cel_look, btbh_gpu_scene_cel_look_defaults, BTBHGPUSceneCelLook, the
    BTBH_GPU_SCENE_CEL_* bits, BTBH_GPU_SCENE_BATCH_NO_CEL and BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS exist (RFC 0036

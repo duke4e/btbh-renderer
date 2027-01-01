@@ -410,6 +410,7 @@ cbuffer MaterialPBR : register(b0, space3)
     float4 camera_position;
     float4 ambient_color_energy;
     float4 directional_direction_energy;
+    // (w of the two colours, since 0.52.0: the emission limit's knee and limit, for btbh_limit_emission only)
     float4 directional_color;
     float4 secondary_directional_direction_energy;
     float4 secondary_directional_color;
@@ -4164,6 +4165,23 @@ FragmentOutput btbh_cel_shade(
 }
 #endif
 
+// BTBH_GPU_SCENE_BATCH_FLAGS3_EMISSION_LIMIT (since 0.52.0): bit 13 of unlit_enabled, set with a limit on the window only.
+static const uint btbh_emission_limit_bit = 8192u;
+
+// BTBHGPUSceneEmissionLimit: above the knee the strongest channel bends toward the limit, and one factor scales all
+// three, so the colour stays. The cascades' source (production_rc_material_source.frag) keeps the whole light.
+float3 btbh_limit_emission(float3 emission)
+{
+    const float knee = directional_color.w;
+    const float strongest = max(emission.r, max(emission.g, emission.b));
+    if ((unlit_enabled & btbh_emission_limit_bit) == 0u || strongest <= knee)
+    {
+        return emission;
+    }
+    const float room = secondary_directional_color.w - knee;
+    return emission * ((knee + room * (1.0f - exp((knee - strongest) / room))) / strongest);
+}
+
 FragmentOutput shade_fragment(FragmentInput input)
 {
     // Taken before any derivative, and discarded with the alpha cut-off below.
@@ -4354,6 +4372,7 @@ FragmentOutput shade_fragment(FragmentInput input)
     const float3 detail_gradient = apply_surface_detail(input, albedo_sample, emission)
         + btbh_rain_ripples(input);
 #endif
+    emission = btbh_limit_emission(emission);
     // The only discard: the alpha cut-off, the dig mask and the coverage cut, after the last derivative.
 #if BTBH_HEIGHT_FADE
     // RFC 0028: and the height fade's cut, by the instance's height and amount (custom y and z), the batch's band and

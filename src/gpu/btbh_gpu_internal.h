@@ -514,6 +514,8 @@ struct BTBHGPUWindow {
     /* Since 0.50.0: btbh_gpu_window_scene_set_wet_ground's (copied; zeroed: none), for every scene present and render
        into a target. */
     BTBHGPUSceneWetGround wet_ground;
+    /* Since 0.52.0: btbh_gpu_window_scene_set_emission_limit's, kept the same way. */
+    BTBHGPUSceneEmissionLimit emission_limit;
     BTBHGPUSceneEffectVolumeStats effect_volume_stats;
     /* Lit volumes (RFC 0019 phase 1; btbh_gpu_scene.c): what btbh_gpu_window_scene_set_volumes set (copied, its volumes
        into volume_list, which volumes.volumes then points at), kept until the next call, for the window's frames;

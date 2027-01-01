@@ -6,7 +6,31 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-Tests and tools only; the library and the shaders are 0.51.2's.
+## [0.52.0] — 2027-01-01
+
+0.52.0: a limit on how bright a surface's own light gets, pixel by pixel, asked for by Be The Bullet Hell v2 for its lamps
+in HDR. 76 of the 214 compiled shader files change (the lit `production_model*.frag`). Without the new call every
+frame is as with 0.51.2, to the byte.
+
+- **`btbh_gpu_window_scene_set_emission_limit`** (`BTBHGPUSceneEmissionLimit`: `knee`, `limit`), for the lit batches with
+  `BTBH_GPU_SCENE_BATCH_FLAGS3_EMISSION_LIMIT` (bit 1 of `flags3`). A pixel whose strongest channel is at most the knee
+  keeps its light; above it the light nears the limit, one factor for all three channels, so the colour stays. In HDR a
+  body's faint lamps then keep their light while its hottest stay under the display's peak; until now one scale had to do
+  for the whole texture. `BTBH_GPU_SCENE_HAS_EMISSION_LIMIT` tells a host it is there.
+- It holds for all the light the batch gives off by itself: the emission (texture, colour, energy, the instance's light),
+  the lit panes, a lamp's lens and what the surface variant adds; in the full, the lean and the cel shaders. Unlit batches,
+  lit particles, FX cards and refracting ones ignore the bit.
+- The radiance cascades' source keeps the whole light, so a limited lamp lights the street as before. Bloom and the
+  screen-space reflections read the picture, so they see the limited light; so does the glow that cascades which are not
+  additive spread a few pixels over a lamp's edge.
+- One pair for the window, in the scene's values before the exposure; it may change every frame and needs no pipeline. The
+  batch keeps its 296 bytes. No struct a host fills changes.
+- `btbh_gpu_scene_flags_smoke` checks it through five shadow and cascade setups: nothing changes without it, a limited
+  light is the formula's to the byte, and the street round a limited lamp keeps its light. The 35 pictures it compares
+  with 0.51.2's are the same. Not tried in the game; its cost (one test a pixel for the batches without the bit) not
+  measured.
+
+Since 0.51.2, tests and tools:
 
 - `tools/check.sh` on the Mac (M4 Pro, macOS 27.3, Xcode 27.3, Metal with its API validation on), 2027-01-01, on 0.51.2
   with the two changes below: 105/105, 3 of them skipped (the two TAAU smokes and `btbh_gpu_fsr3_motion_smoke`: neither

@@ -70,6 +70,17 @@
  * - prewarming the unflagged scenes in a fresh window leaves the flagged ones no pipeline or shader to make;
  * - refusals, naming the batch (present and prewarm): with INSTANCE_UV_RECT, DISSOLVE, GLITTER, a lit particle, a
  *   refracting batch, a world detail or table seeded by custom x; a detail seeded by w and SHATTER are taken.
+ * Set (0.52.0, Be The Bullet Hell v2's lamps in HDR): the emission limit (btbh_gpu_window_scene_set_emission_limit,
+ * BTBH_GPU_SCENE_BATCH_FLAGS3_EMISSION_LIMIT) on the same street, through the same five configs:
+ * - byte for byte as without it: the bit without a limit, a limit without the bit, a knee over every light, the bit on
+ *   the unlit batches and on the glow outside the view (the cascades' source keeps the whole light); a low limit makes
+ *   nothing brighter, and on the glow alone changes no pixel around it (a few at its edge with the cascades that are
+ *   not additive, whose smaller image carries the emission);
+ * - a limited colour draws within a level of the same batch with the energy the header's formula gives, in the full, the
+ *   lean and the cel shaders; a texture's faint texels keep their bytes beside its hot ones; the instance's light comes
+ *   before the limit; the lit panes and the lamp's lens take it;
+ * - refused calls keep what was set; the batch's next bit is refused.
+ *
  * - BTBH_SMOKE_BENCH=1 (or =ssr, =hbao, =facing, =contact): the flags' cost at 1920x1080, in interleaved turns
  *   (prints only): the reflections without the cascades unset (which return before they march), with the flag and
  *   off; the HBAO and the reflections under additive cascades with KEEP_HBAO and without, and without the cascades;
@@ -2919,6 +2930,268 @@ static void check_light_factor(SmokeWindow *smoke, BTBHGPUDevice *device) {
 }
 #endif
 
+#if defined(BTBH_GPU_SCENE_HAS_EMISSION_LIMIT)
+/* ---------------------------------------------------------------------------- set: the emission limit (0.52.0) */
+
+enum { EMISSION_TEXTURED = 1u, EMISSION_HALF_LIGHT = 2u, EMISSION_LEAN = 4u };
+
+/* The blackout scene with a wider tone curve, the glow and the skinned quad emitting one colour (the glow its texture
+   with EMISSION_TEXTURED) at these energies, the bit on the `flagged` light batches. */
+static uint8_t *render_emission(SmokeWindow *smoke, const LightConfig *config, float glow, float skinned,
+    uint32_t flagged, uint32_t options) {
+    static Scene scene;
+    uint32_t light[LIGHT_COUNT];
+    build_blackout_scene(smoke, config, &scene, light);
+    scene.post.tonemap_white = 8.0f;
+    if ((options & EMISSION_LEAN) != 0u) {
+        scene.post.flags |= (uint8_t)BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS;
+    }
+    BTBHGPUSceneGeometryBatch *batch = &scene.batches[light[LIGHT_GLOW]];
+    if ((options & EMISSION_TEXTURED) == 0u) {
+        batch->emission_texture = NULL;
+    }
+    batch->emission_energy = glow;
+    scene.batches[light[LIGHT_SKINNED]].emission_energy = skinned;
+    if ((options & EMISSION_HALF_LIGHT) != 0u) {
+        set_light_factor(&scene, light, LIGHT_BIT(LIGHT_GLOW), 0.5f, true);
+    }
+    for (uint32_t role = 0u; role < LIGHT_COUNT; ++role) {
+        if ((flagged & LIGHT_BIT(role)) != 0u) {
+            scene.batches[light[role]].flags3 |= BTBH_GPU_SCENE_BATCH_FLAGS3_EMISSION_LIMIT;
+        }
+    }
+    return render(smoke, &scene);
+}
+
+static void set_emission_limit(SmokeWindow *smoke, float knee, float limit) {
+    const BTBHGPUSceneEmissionLimit emission_limit = { .knee = knee, .limit = limit };
+    BTBHGPUSceneReport report;
+    assert(btbh_gpu_window_scene_set_emission_limit(smoke->window, &emission_limit, &report) == BTBH_GPU_OK);
+}
+
+/* What the header says of a strongest channel e. */
+static float limited_emission(float e, float knee, float limit) {
+    return e <= knee ? e : knee + (limit - knee) * (1.0f - expf(-(e - knee) / (limit - knee)));
+}
+
+/* Limited emissions against the same batches with the energies the header's formula gives (both colours have a channel
+   at 255, so the energy is the strongest channel): within a level, and far from the unlimited ones. */
+static void check_emission_formula(SmokeWindow *smoke, const LightConfig *config, uint32_t options, const char *look) {
+    static const float pairs[3][2] = { { 1.0f, 2.0f }, { 0.0f, 1.5f }, { 3.5f, 4.0f } };
+    const uint32_t both = LIGHT_BIT(LIGHT_GLOW) | LIGHT_BIT(LIGHT_SKINNED);
+    uint8_t *none = render_emission(smoke, config, 5.0f, 3.0f, 0u, options);
+    for (uint32_t pair = 0u; pair < 3u; ++pair) {
+        const float knee = pairs[pair][0];
+        const float limit = pairs[pair][1];
+        set_emission_limit(smoke, knee, limit);
+        uint8_t *held = render_emission(smoke, config, 5.0f, 3.0f, both, options);
+        uint8_t *scaled = render_emission(smoke, config, limited_emission(5.0f, knee, limit),
+            limited_emission(3.0f, knee, limit), 0u, options);
+        int largest = 0;
+        int furthest = 0;
+        const uint32_t differing = differing_pixels(held, scaled, &largest);
+        const uint32_t changed = differing_pixels(held, none, &furthest);
+        printf("EMISSION_LIMIT, %s%s, %.1f to %.1f: %u pixels differ from the formula's energies (largest %d), %u from "
+               "no limit (largest %d)\n", config->name, look, knee, limit, differing, largest, changed,
+            furthest);
+        assert(largest <= 1);
+        assert(changed > 100u && furthest > 3);
+        free(held);
+        free(scaled);
+    }
+    set_emission_limit(smoke, 0.0f, 0.0f);
+    free(none);
+}
+
+static void check_emission_limit(SmokeWindow *smoke) {
+    char what[200];
+    BTBHGPUSceneReport report;
+    const uint32_t lit = LIGHT_BIT(LIGHT_GLASS) | LIGHT_BIT(LIGHT_LENS) | LIGHT_BIT(LIGHT_GLOW) |
+        LIGHT_BIT(LIGHT_SKINNED) | LIGHT_BIT(LIGHT_FAR_GLOW);
+    for (uint32_t index = 0u; index < LIGHT_CONFIG_COUNT; ++index) {
+        const LightConfig *config = &light_configs[index];
+        uint8_t *none = render_emission(smoke, config, 5.0f, 3.0f, 0u, 0u);
+        /* The bit without a limit, a limit without the bit, a knee over every light: byte for byte as without. */
+        uint8_t *bit_alone = render_emission(smoke, config, 5.0f, 3.0f, LIGHT_ALL, 0u);
+        set_emission_limit(smoke, 0.1f, 0.2f);
+        uint8_t *limit_alone = render_emission(smoke, config, 5.0f, 3.0f, 0u, 0u);
+        /* Nor does it reach an unlit batch, or the cascades' source: the glow outside the view lights the street as
+           before. */
+        uint8_t *unreached = render_emission(smoke, config, 5.0f, 3.0f, (LIGHT_ALL & ~lit) | LIGHT_BIT(LIGHT_FAR_GLOW),
+            0u);
+        uint8_t *low = render_emission(smoke, config, 5.0f, 3.0f, lit, 0u);
+        set_emission_limit(smoke, 1000.0f, 2000.0f);
+        uint8_t *high = render_emission(smoke, config, 5.0f, 3.0f, LIGHT_ALL, 0u);
+        set_emission_limit(smoke, 0.0f, 0.0f);
+        (void)snprintf(what, sizeof(what), "EMISSION_LIMIT, %s: the bit without a limit against unflagged",
+            config->name);
+        expect_same(what, bit_alone, none);
+        (void)snprintf(what, sizeof(what), "EMISSION_LIMIT, %s: a limit without the bit against none", config->name);
+        expect_same(what, limit_alone, none);
+        (void)snprintf(what, sizeof(what),
+            "EMISSION_LIMIT, %s: on the unlit batches and the glow outside the view against none", config->name);
+        expect_same(what, unreached, none);
+        (void)snprintf(what, sizeof(what), "EMISSION_LIMIT, %s: a knee of 1000 against none", config->name);
+        expect_same(what, high, none);
+        (void)snprintf(what, sizeof(what), "EMISSION_LIMIT, %s: 0.1 to 0.2 on the lit batches against none",
+            config->name);
+        (void)expect_different(what, low, none);
+        uint32_t brighter = 0u;
+        for (uint32_t at = 0u; at < TEXELS * 4u; ++at) {
+            brighter += low[at] > none[at] ? 1u : 0u;
+        }
+        printf("EMISSION_LIMIT, %s: %u values brighter with the limit\n", config->name, brighter);
+        assert(brighter == 0u);
+        /* The glow alone limited: only its own pixels change; the light it casts through the cascades stays. With the
+           cascades (not additive) its emission rides their smaller image (production_hrc_resolve.comp.hlsl), which
+           spreads it over the edge by a few pixels, limited or not. */
+        {
+            static Scene scene;
+            uint32_t light[LIGHT_COUNT];
+            int rectangle[4];
+            build_blackout_scene(smoke, config, &scene, light);
+            box_rectangle(&scene, light[LIGHT_GLOW], rectangle);
+            set_emission_limit(smoke, 0.1f, 0.2f);
+            uint8_t *glow = render_emission(smoke, config, 5.0f, 3.0f, LIGHT_BIT(LIGHT_GLOW), 0u);
+            set_emission_limit(smoke, 0.0f, 0.0f);
+            uint32_t inside = 0u;
+            uint32_t outside = 0u;
+            int reach = 0;
+            for (int y = 0; y < (int)TARGET_SIZE; ++y) {
+                for (int x = 0; x < (int)TARGET_SIZE; ++x) {
+                    const uint32_t at = ((uint32_t)y * TARGET_SIZE + (uint32_t)x) * 4u;
+                    if (memcmp(&glow[at], &none[at], 4u) == 0) {
+                        continue;
+                    }
+                    const int beyond[4] = { rectangle[0] - x, rectangle[1] - y, x - rectangle[2], y - rectangle[3] };
+                    int distance = 0;
+                    for (uint32_t side = 0u; side < 4u; ++side) {
+                        distance = beyond[side] > distance ? beyond[side] : distance;
+                    }
+                    inside += distance == 0 ? 1u : 0u;
+                    outside += distance > 0 ? 1u : 0u;
+                    reach = distance > reach ? distance : reach;
+                }
+            }
+            printf("EMISSION_LIMIT, %s: the glow alone limited: %u of its pixels change, %u around it (at most %d away)\n",
+                config->name, inside, outside, reach);
+            assert(inside > 50u && reach <= (config->cascades == CASCADES_ON ? 8 : 0));
+            free(glow);
+        }
+        char name[96];
+        (void)snprintf(name, sizeof(name), "emission-%s-none", config->name);
+        dump_image(name, none);
+        (void)snprintf(name, sizeof(name), "emission-%s-low", config->name);
+        dump_image(name, low);
+        free(none);
+        free(bit_alone);
+        free(limit_alone);
+        free(unreached);
+        free(low);
+        free(high);
+    }
+    /* The formula, without the cascades (whose source keeps the whole light, unlike a batch with less energy), in the
+       full, the lean and the cel shaders. */
+    check_emission_formula(smoke, &light_configs[0], 0u, "");
+    check_emission_formula(smoke, &light_configs[1], 0u, "");
+    {
+        uint8_t *full = render_emission(smoke, &light_configs[0], 5.0f, 3.0f, 0u, 0u);
+        uint8_t *lean = render_emission(smoke, &light_configs[0], 5.0f, 3.0f, 0u, EMISSION_LEAN);
+        (void)expect_different("EMISSION_LIMIT: the lean shaders against the full ones", lean, full);
+        free(full);
+        free(lean);
+    }
+    check_emission_formula(smoke, &light_configs[0], EMISSION_LEAN, ", lean");
+    BTBHGPUSceneCelLook cel;
+    btbh_gpu_scene_cel_look_defaults(&cel);
+    assert(btbh_gpu_window_scene_set_cel_look(smoke->window, &cel, &report) == BTBH_GPU_OK);
+    check_emission_formula(smoke, &light_configs[0], 0u, ", cel");
+    assert(btbh_gpu_window_scene_set_cel_look(smoke->window, NULL, &report) == BTBH_GPU_OK);
+    /* The lit panes and the lamp's lens each. */
+    for (uint32_t role = LIGHT_GLASS; role <= LIGHT_LENS; ++role) {
+        uint8_t *none = render_emission(smoke, &light_configs[0], 5.0f, 3.0f, 0u, 0u);
+        set_emission_limit(smoke, 0.1f, 0.2f);
+        uint8_t *held = render_emission(smoke, &light_configs[0], 5.0f, 3.0f, LIGHT_BIT(role), 0u);
+        set_emission_limit(smoke, 0.0f, 0.0f);
+        (void)snprintf(what, sizeof(what), "EMISSION_LIMIT: the %s alone against none", light_names[role]);
+        (void)expect_different(what, held, none);
+        free(none);
+        free(held);
+    }
+    /* One texture's faint texels (0.1) keep their light to the byte while its hot ones (5) are held; and the instance's
+       light comes before the limit. */
+    {
+        static Scene scene;
+        uint32_t light[LIGHT_COUNT];
+        int rectangle[4];
+        build_blackout_scene(smoke, &light_configs[0], &scene, light);
+        box_rectangle(&scene, light[LIGHT_GLOW], rectangle);
+        uint8_t *none = render_emission(smoke, &light_configs[0], 5.0f, 3.0f, 0u, EMISSION_TEXTURED);
+        set_emission_limit(smoke, 1.0f, 2.0f);
+        uint8_t *held = render_emission(smoke, &light_configs[0], 5.0f, 3.0f, LIGHT_BIT(LIGHT_GLOW),
+            EMISSION_TEXTURED);
+        uint8_t *half = render_emission(smoke, &light_configs[0], 5.0f, 3.0f, LIGHT_BIT(LIGHT_GLOW),
+            EMISSION_HALF_LIGHT);
+        uint8_t *half_energy = render_emission(smoke, &light_configs[0], 2.5f, 3.0f, LIGHT_BIT(LIGHT_GLOW), 0u);
+        set_emission_limit(smoke, 0.0f, 0.0f);
+        uint32_t kept = 0u;
+        uint32_t lowered = 0u;
+        for (int y = rectangle[1] + 2; y <= rectangle[3] - 2; ++y) {
+            for (int x = rectangle[0] + 2; x <= rectangle[2] - 2; ++x) {
+                const uint32_t at = ((uint32_t)y * TARGET_SIZE + (uint32_t)x) * 4u;
+                const bool same = memcmp(&none[at], &held[at], 4u) == 0;
+                kept += same ? 1u : 0u;
+                lowered += same ? 0u : 1u;
+            }
+        }
+        printf("EMISSION_LIMIT, a texture from 0.1 to 5, 1.0 to 2.0: %u of its pixels as before, %u lower\n", kept,
+            lowered);
+        assert(kept > 20u && lowered > 20u);
+        expect_same("EMISSION_LIMIT: half the instance's light against half the energy", half, half_energy);
+        free(none);
+        free(held);
+        free(half);
+        free(half_energy);
+    }
+    /* What the call refuses, keeping what it had; and the batch's next bit. */
+    {
+        static const BTBHGPUSceneEmissionLimit refused[] = {
+            { .knee = -1.0f, .limit = 2.0f }, { .knee = NAN, .limit = 2.0f }, { .knee = 1.0f, .limit = NAN },
+            { .knee = 1.0f, .limit = INFINITY }, { .knee = 2.0f, .limit = 2.0f }, { .knee = 1.0f, .limit = 0.0f },
+            { .knee = 1.0f, .limit = 2.0f, .reserved = { 0.0f, 1.0f } },
+        };
+        set_emission_limit(smoke, 1.0f, 2.0f);
+        const uint32_t flagged = LIGHT_BIT(LIGHT_GLOW);
+        uint8_t *before = render_emission(smoke, &light_configs[1], 5.0f, 3.0f, flagged, 0u);
+        for (uint32_t index = 0u; index < sizeof(refused) / sizeof(refused[0]); ++index) {
+            memset(&report, 0, sizeof(report));
+            assert(btbh_gpu_window_scene_set_emission_limit(smoke->window, &refused[index], &report) ==
+                BTBH_GPU_INVALID_ARGUMENT);
+            assert(strstr(report.message, "Emission limit: ") == report.message);
+        }
+        assert(btbh_gpu_window_scene_set_emission_limit(NULL, &refused[0], NULL) == BTBH_GPU_INVALID_ARGUMENT);
+        uint8_t *after = render_emission(smoke, &light_configs[1], 5.0f, 3.0f, flagged, 0u);
+        expect_same("EMISSION_LIMIT: after refused calls against before", after, before);
+        assert(btbh_gpu_window_scene_set_emission_limit(smoke->window, NULL, &report) == BTBH_GPU_OK);
+        uint8_t *none = render_emission(smoke, &light_configs[1], 5.0f, 3.0f, 0u, 0u);
+        uint8_t *cleared = render_emission(smoke, &light_configs[1], 5.0f, 3.0f, flagged, 0u);
+        expect_same("EMISSION_LIMIT: after NULL against none", cleared, none);
+        free(before);
+        free(after);
+        free(none);
+        free(cleared);
+        static Scene scene;
+        uint32_t light[LIGHT_COUNT];
+        build_blackout_scene(smoke, &light_configs[1], &scene, light);
+        scene.batches[light[LIGHT_GLOW]].flags3 = 1u << 2;
+        uint8_t *unknown = render_scene(smoke, &scene, BTBH_GPU_INVALID_ARGUMENT, &report);
+        assert(unknown == NULL);
+        printf("EMISSION_LIMIT: %u calls refused; flags3 bit 2 refused: %s\n",
+            (uint32_t)(sizeof(refused) / sizeof(refused[0])) + 1u, report.message);
+    }
+}
+#endif
+
 #if defined(SMOKE_HAS_0120)
 /* What carries BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK in render_look. */
 enum { LOOK_BEAM = 1u, LOOK_UNLIT_BOX = 2u, LOOK_EVERY = 4u };
@@ -3738,6 +4011,9 @@ int main(void) {
         check_keep_hbao_any_ao(&smoke);
         check_keep_hbao_contact(&smoke);
         check_light_factor(&smoke, device);
+#endif
+#if defined(BTBH_GPU_SCENE_HAS_EMISSION_LIMIT)
+        check_emission_limit(&smoke);
 #endif
 #if defined(SMOKE_HAS_0120)
         check_keep_cascades_look(&smoke, device);

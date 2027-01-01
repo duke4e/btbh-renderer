@@ -184,6 +184,9 @@ typedef struct BTBHGPUSceneFragmentUniforms {
        read (and draws TENT). Pushed with the rest of the shadow block, only while the frame's shadows are on. */
     float shadow_filter_controls[4];
 } BTBHGPUSceneFragmentUniforms;
+/* (0.52.0) unlit_enabled's bit for BTBH_GPU_SCENE_BATCH_FLAGS3_EMISSION_LIMIT (production_model.frag.hlsl's
+   btbh_emission_limit_bit); the bits under it are btbh_gpu_cel.h's (11 and 12) and those named where they are set. */
+#define BTBH_GPU_SCENE_EMISSION_LIMIT_BIT 8192u
 /* The block's layout is the shaders' MaterialPBR, word for word: the new word where production_model.frag.hlsl reads it,
    and the whole under SDL's 4 KiB uniform section (MAX_UBO_SECTION_SIZE, the range Vulkan binds), past which a shadowed
    shader would read outside what is bound. */
@@ -9139,7 +9142,10 @@ static bool btbh_gpu_scene_validate_batches(
                 BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE |
                 BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE
             )) == 0u &&
-            (batch->flags3 & ~(uint32_t)BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL) == 0u &&
+            (batch->flags3 & ~(uint32_t)(
+                BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL |
+                BTBH_GPU_SCENE_BATCH_FLAGS3_EMISSION_LIMIT
+            )) == 0u &&
             btbh_gpu_scene_detail_parameters_valid(batch->detail_parameters) &&
             (batch->albedo_texture == NULL ||
              (batch->albedo_texture->owner == window &&
@@ -13796,6 +13802,8 @@ typedef struct BTBHGPUSceneFrameSetup {
     uint32_t height_fade_phase;
     /* The window's wet ground (btbh_gpu_window_scene_set_wet_ground, since 0.50.0): spare words of the fragment block. */
     BTBHGPUSceneWetGround wet_ground;
+    /* The window's emission limit (btbh_gpu_window_scene_set_emission_limit, since 0.52.0): two more spare words. */
+    BTBHGPUSceneEmissionLimit emission_limit;
     bool height_fade_advance;
     /* RFC 0028, BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS in a prewarm's post (set by the prewarm after
        btbh_gpu_scene_prepare_frame, false in a present): a faded batch's pipelines without the bit are made too. */
@@ -15046,6 +15054,12 @@ static void btbh_gpu_scene_frame_uniforms(
         uniforms->secondary_directional_color,
         sizeof(fragment_uniforms->secondary_directional_color)
     );
+    /* BTBHGPUSceneEmissionLimit (0.52.0), in the two colours' fourth words, which are 1 and unread otherwise; read for the
+       batches with BTBH_GPU_SCENE_EMISSION_LIMIT_BIT only. */
+    if (setup->emission_limit.limit > 0.0f) {
+        fragment_uniforms->directional_color[3] = setup->emission_limit.knee;
+        fragment_uniforms->secondary_directional_color[3] = setup->emission_limit.limit;
+    }
     fragment_uniforms->spot_position_range[0] = view_lighting->spot_position_x;
     fragment_uniforms->spot_position_range[1] = view_lighting->spot_position_y;
     fragment_uniforms->spot_position_range[2] = view_lighting->spot_position_z;
@@ -16604,6 +16618,7 @@ static bool btbh_gpu_scene_prepare_frame(
     setup->cel_grade_files = btbh_cel_grades(&window->cel_look, post->tonemap_mode);
     setup->cel_ao_files = btbh_cel_ao_steps(&window->cel_look) != 0u;
     setup->wet_ground = window->wet_ground;
+    setup->emission_limit = window->emission_limit;
     /* RFC 0016: BTBH_GPU_SCENE_PREPASS=0 ignores BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS (for measuring). */
     const char *prepass = SDL_getenv("BTBH_GPU_SCENE_PREPASS");
     setup->prepass = !(prepass != NULL && strcmp(prepass, "0") == 0);
@@ -24903,6 +24918,11 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                             ((batch->flags3 & BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL) != 0u
                                 ? BTBH_CEL_FACE_NORMAL_BIT
                                 : 0u)
+                        : 0u) |
+                    /* (0.52.0) Bit 13: its own light takes the window's emission limit. */
+                    ((batch->flags3 & BTBH_GPU_SCENE_BATCH_FLAGS3_EMISSION_LIMIT) != 0u &&
+                     batch->unlit_enabled == 0u && setup.emission_limit.limit > 0.0f
+                        ? BTBH_GPU_SCENE_EMISSION_LIMIT_BIT
                         : 0u);
                 /* RFC 0016: a prepassed batch's cut-off is 0 (refused above it), so the scene shader's discard could
                    only take a fragment whose albedo alpha is negative (host data), and one the prepass drew would leave
@@ -28477,6 +28497,40 @@ BTBHGPUResult btbh_gpu_window_scene_set_wet_ground(
             window->wet_ground = *wet_ground;
         } else {
             SDL_zero(window->wet_ground);
+        }
+    }
+    if (report != NULL) {
+        report->result = result;
+        (void)snprintf(report->message, sizeof(report->message), "%s", problem != NULL ? problem : "");
+    }
+    return result;
+}
+
+BTBHGPUResult btbh_gpu_window_scene_set_emission_limit(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneEmissionLimit *emission_limit,
+    BTBHGPUSceneReport *report
+) {
+    const char *problem = NULL;
+    if (window == NULL) {
+        problem = "Emission limit: the window is NULL";
+    } else if (emission_limit != NULL) {
+        const bool none = emission_limit->knee == 0.0f && emission_limit->limit == 0.0f;
+        /* (Written so that a NaN fails.) */
+        if (!(emission_limit->knee >= 0.0f && isfinite(emission_limit->knee))) {
+            problem = "Emission limit: knee is below 0 or not finite";
+        } else if (!none && !(emission_limit->limit > emission_limit->knee && isfinite(emission_limit->limit))) {
+            problem = "Emission limit: limit is not above knee or not finite";
+        } else if (emission_limit->reserved[0] != 0.0f || emission_limit->reserved[1] != 0.0f) {
+            problem = "Emission limit: reserved is not 0";
+        }
+    }
+    const BTBHGPUResult result = problem != NULL ? BTBH_GPU_INVALID_ARGUMENT : BTBH_GPU_OK;
+    if (problem == NULL) {
+        if (emission_limit != NULL) {
+            window->emission_limit = *emission_limit;
+        } else {
+            SDL_zero(window->emission_limit);
         }
     }
     if (report != NULL) {
